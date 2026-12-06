@@ -29,7 +29,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: 'npm'
 
       - name: Install Dependencies
@@ -49,6 +49,18 @@ jobs:
         uses: actions/upload-pages-artifact@v3
         with:
           path: './dist'
+
+      - name: Wait for legacy Pages branch job if active
+        run: |
+          for i in $(seq 1 15); do
+            status=$(curl -fsSL -H "User-Agent: GradeScan-Pages-Deploy" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/runs?head_sha=${{ github.sha }}" \
+              | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); const r=(d.workflow_runs||[]).find(x=>x.name==='pages build and deployment'&&x.status!=='completed'); console.log(r?r.status:'none');" || echo "none")
+            if [ "$status" = "none" ]; then
+              break
+            fi
+            sleep 4
+          done
 
       - name: Deploy to GitHub Pages
         id: deployment
