@@ -224,24 +224,16 @@ export const ScanPapersPage: React.FC = () => {
   }, [activeFacingMode]);
 
   useEffect(() => {
-    isMountedRef.current = true;
-    loadInitialData();
-    enumerateCameras();
+  isMountedRef.current = true;
+  loadInitialData();
+  enumerateCameras();
 
-    // Automatically initialize and launch portrait camera on mount
-    const autoStartTimer = setTimeout(() => {
-      if (isMountedRef.current) {
-        startCamera();
-      }
-    }, 350);
-
-    return () => {
-      isMountedRef.current = false;
-      cameraSessionRef.current++;
-      clearTimeout(autoStartTimer);
-      stopCamera();
-    };
-  }, []);
+  return () => {
+    isMountedRef.current = false;
+    cameraSessionRef.current++;
+    stopCamera();
+  };
+}, []);
 
   // Responsive container observer for pixel-perfect rotation and containment
   useEffect(() => {
@@ -319,6 +311,34 @@ export const ScanPapersPage: React.FC = () => {
     }
   };
 
+  const resetCameraResources = () => {
+    cameraActiveRef.current = false;
+
+    // Unlock screen orientation
+    try {
+      ScreenOrientation.unlock();
+    } catch (e) {
+      try {
+        if (screen.orientation && 'unlock' in screen.orientation) {
+          screen.orientation.unlock();
+        }
+      } catch (err) {}
+    }
+
+    if (animationFrameRef.current !== null) {
+      cancelAnimationFrame(animationFrameRef.current);
+      animationFrameRef.current = null;
+    }
+
+    cameraService.stopCamera(videoRef.current);
+    stableCountRef.current = 0;
+    lastCornersRef.current = null;
+    setTorchEnabled(false);
+    setHasTorch(false);
+    setCameraActive(false);
+    setAlignmentState('searching');
+  };
+
   const startCamera = async (
     targetDeviceId?: string,
     overrideFacingMode?: 'user' | 'environment'
@@ -330,7 +350,8 @@ export const ScanPapersPage: React.FC = () => {
     try {
       setCameraError(null);
       setSaveErrorBanner(null);
-      stopCamera();
+      // Clean up any prior stream without invalidating this session's ID
+      resetCameraResources();
 
       // 1. Force screen orientation to portrait on mobile/Android devices
       try {
@@ -394,11 +415,6 @@ export const ScanPapersPage: React.FC = () => {
       setAlignmentState('searching');
       setScanStatusMessage('Position all 4 corner black boxes within view');
 
-      // Re-trigger playback once active to ensure Android WebView / Chrome decodes visible frames
-      if (videoRef.current && videoRef.current.paused) {
-        videoRef.current.play().catch(() => {});
-      }
-
       // Refresh camera device list now that user granted permission (populates labels)
       enumerateCameras();
 
@@ -452,31 +468,8 @@ export const ScanPapersPage: React.FC = () => {
 
   const stopCamera = () => {
     cameraSessionRef.current++;
-    cameraActiveRef.current = false;
-
-    // Unlock screen orientation
-    try {
-      ScreenOrientation.unlock();
-    } catch (e) {
-      try {
-        if (screen.orientation && 'unlock' in screen.orientation) {
-          screen.orientation.unlock();
-        }
-      } catch (err) {}
-    }
-
-    if (animationFrameRef.current !== null) {
-      cancelAnimationFrame(animationFrameRef.current);
-      animationFrameRef.current = null;
-    }
-
-    cameraService.stopCamera(videoRef.current);
-    stableCountRef.current = 0;
-    lastCornersRef.current = null;
-    setTorchEnabled(false);
-    setHasTorch(false);
-    setCameraActive(false);
-    setAlignmentState('searching');
+    isStartingRef.current = false;
+    resetCameraResources();
   };
 
   const toggleTorch = async () => {
@@ -793,9 +786,22 @@ export const ScanPapersPage: React.FC = () => {
     contextSnapshot?: { quiz: Quiz; keys: AnswerKey[]; roster: Student[] }
   ) => {
     const activeQuiz = contextSnapshot?.quiz || selectedQuizRef.current;
-    const activeKeys = contextSnapshot?.keys || answerKeysRef.current;
+    let activeKeys = contextSnapshot?.keys || answerKeysRef.current;
     const activeRoster = contextSnapshot?.roster || studentsRef.current;
     if (!activeQuiz) return;
+
+    // Ensure saved answer keys are loaded if scan triggered immediately on quiz change
+    if (activeKeys.length === 0) {
+      try {
+        const fetchedKeys = await db.getAnswerKeys(activeQuiz.id);
+        if (fetchedKeys && fetchedKeys.length > 0) {
+          activeKeys = fetchedKeys;
+          setAnswerKeys(fetchedKeys);
+        }
+      } catch (keyErr) {
+        console.warn('Could not refresh empty answer keys before grading:', keyErr);
+      }
+    }
 
     // Audio cue
     if (soundEnabledRef.current) {
@@ -869,15 +875,20 @@ export const ScanPapersPage: React.FC = () => {
 
     // Criteria for automatic saving:
     // 1. Auto-save is enabled
-    // 2. Exactly one unique student is matched and registered
-    // 3. Student ID / LRN is complete, non-blank, and has no ambiguous/double-marked ID columns
-    // 4. Overall confidence is high (>= 70%)
-    // 5. Corners are cleanly detected and image is sharp and properly illuminated
-    // 6. Duplicate check succeeded and confirmed not a duplicate submission
-    // 7. No conflicting multiple marks
-    const isCleanScan = !data.questions.some(q => q.isMultiple);
+    // 2. Answer key is configured for all non-excluded items
+    // 3. Exactly one unique student is matched and registered
+    // 4. Student ID / LRN is complete, non-blank, and has no ambiguous/double-marked ID columns
+    // 5. Overall confidence is high (>= 70%)
+    // 6. Corners are cleanly detected and image is sharp and properly illuminated
+    // 7. Duplicate check succeeded and confirmed not a duplicate submission
+    // 8. No items require manual review (ambiguous, invalid multiple-mark, or unkeyed)
+    const hasMissingKeys =
+      (evalResult.missingKeyCount ?? 0) > 0 ||
+      evalResult.itemResults.some(item => !item.isExcluded && item.hasAnswerKey === false);
+    const isCleanScan = !evalResult.itemResults.some(item => Boolean(item.needsReview));
     const canAutoSave =
       autoSaveEnabledRef.current &&
+      !hasMissingKeys &&
       found !== null &&
       !isBlankId &&
       idIsComplete &&
@@ -969,6 +980,8 @@ export const ScanPapersPage: React.FC = () => {
 
     if (isDuplicate) {
       warningMsg = `Warning: Student (${found ? `${found.last_name}, ${found.first_name}` : displayIdentifier}) already has a submitted score for this exam!`;
+    } else if (hasMissingKeys) {
+      warningMsg = `Answer key is missing or incomplete (${evalResult.missingKeyCount ?? evalResult.itemResults.filter(i => !i.isExcluded && i.hasAnswerKey === false).length} item(s) without keys). Please configure the answer key before recording scores.`;
     } else if (duplicateCheckError) {
       warningMsg = `Could not verify duplicate submissions (offline or connection error). Please check before saving to avoid duplicate scores.`;
     } else if (matchingStudents.length > 1) {
@@ -986,7 +999,7 @@ export const ScanPapersPage: React.FC = () => {
     } else if (data.isPoorlyLit) {
       warningMsg = `Captured sheet lighting was too dark. Verify answers carefully before saving.`;
     } else if (!isCleanScan) {
-      warningMsg = `Review required: Paper contains multiple markings on one or more items.`;
+      warningMsg = `Review required: One or more items are ambiguous, uncertain, or have conflicting multiple markings.`;
     } else if (data.overallConfidence < 70) {
       warningMsg = `Low OMR confidence (${data.overallConfidence}%). Verify bubble markings before saving.`;
     }
@@ -1109,7 +1122,7 @@ export const ScanPapersPage: React.FC = () => {
         scannedImageUrl,
         evaluation,
         scanResult?.overallConfidence || 95,
-        reviewQuestions.some(q => q.isMultiple || q.confidence < 50),
+        evaluation.itemResults.some(item => Boolean(item.needsReview) || item.hasAnswerKey === false),
         activeQuiz,
         studentsRef.current
       );
@@ -1164,13 +1177,18 @@ export const ScanPapersPage: React.FC = () => {
 
     reader.onload = (event) => {
       img.onload = async () => {
+        // Bound extreme high-megapixel iPhone/mobile photos cleanly to protect WKWebView Canvas memory
+        const MAX_UPLOAD_DIM = 2000;
+        const maxSide = Math.max(img.width, img.height);
+        const scale = maxSide > MAX_UPLOAD_DIM ? 1800 / maxSide : 1;
+
         const canvas = document.createElement('canvas');
-        canvas.width = img.width;
-        canvas.height = img.height;
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
 
-        ctx.drawImage(img, 0, 0);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         const snapshotUrl = canvas.toDataURL('image/jpeg', 0.88);
 
         try {
@@ -1241,6 +1259,20 @@ export const ScanPapersPage: React.FC = () => {
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
+      // renderAnswerSheetToCanvas() resizes the canvas to 2x canonical resolution (2000 x 2828)
+      // and restores the 2D transform, so sample bubble marks must scale to canvas.width/canvas.height.
+      const drawW = canvas.width;
+      const drawH = canvas.height;
+      const drawSampleBubble = (normX: number, normY: number, normRadius: number) => {
+        const bx = normX * drawW;
+        const by = normY * drawH;
+        const br = normRadius * drawW;
+        ctx.beginPath();
+        ctx.arc(bx, by, br * 0.78, 0, Math.PI * 2);
+        ctx.fillStyle = '#1e293b';
+        ctx.fill();
+      };
+
       if (mode === 'lrn_12') {
         // Mark Student Alexander Wright's LRN: 109283746501
         const idBubbles = getStudentIdBubbleCoordinates('lrn_12');
@@ -1249,13 +1281,7 @@ export const ScanPapersPage: React.FC = () => {
           const targetDigit = demoLrnDigits[col];
           const bubble = idBubbles.find(b => b.digitColumn === col && b.digitValue === targetDigit);
           if (bubble) {
-            const bx = bubble.normX * CANONICAL_WIDTH;
-            const by = bubble.normY * CANONICAL_HEIGHT;
-            const br = bubble.normRadius * CANONICAL_WIDTH;
-            ctx.beginPath();
-            ctx.arc(bx, by, br * 0.78, 0, Math.PI * 2);
-            ctx.fillStyle = '#1e293b';
-            ctx.fill();
+            drawSampleBubble(bubble.normX, bubble.normY, bubble.normRadius);
           }
         }
       } else {
@@ -1266,13 +1292,7 @@ export const ScanPapersPage: React.FC = () => {
           const targetDigit = demoIdDigits[col];
           const bubble = idBubbles.find(b => b.digitColumn === col && b.digitValue === targetDigit);
           if (bubble) {
-            const bx = bubble.normX * CANONICAL_WIDTH;
-            const by = bubble.normY * CANONICAL_HEIGHT;
-            const br = bubble.normRadius * CANONICAL_WIDTH;
-            ctx.beginPath();
-            ctx.arc(bx, by, br * 0.78, 0, Math.PI * 2);
-            ctx.fillStyle = '#1e293b';
-            ctx.fill();
+            drawSampleBubble(bubble.normX, bubble.normY, bubble.normRadius);
           }
         }
       }
@@ -1288,13 +1308,7 @@ export const ScanPapersPage: React.FC = () => {
 
         const b = qBubbles.find(item => item.questionNumber === q && item.optionLabel === chosenOpt);
         if (b) {
-          const bx = b.normX * CANONICAL_WIDTH;
-          const by = b.normY * CANONICAL_HEIGHT;
-          const br = b.normRadius * CANONICAL_WIDTH;
-          ctx.beginPath();
-          ctx.arc(bx, by, br * 0.78, 0, Math.PI * 2);
-          ctx.fillStyle = '#1e293b';
-          ctx.fill();
+          drawSampleBubble(b.normX, b.normY, b.normRadius);
         }
       }
 
@@ -1324,17 +1338,25 @@ export const ScanPapersPage: React.FC = () => {
     const activeKeys = reviewAnswerKeys.length > 0 ? reviewAnswerKeys : answerKeysRef.current;
     if (!activeQuiz) return;
 
+    const itemKey = activeKeys.find(k => k.question_number === qNumber);
+    const allowsMultiple = (itemKey?.correct_options?.length ?? 0) > 1;
+
     setReviewQuestions(prev => {
       const updated = prev.map(q => {
         if (q.questionNumber !== qNumber) return q;
-        const newMarked = q.markedOptions.includes(option)
-          ? q.markedOptions.filter(o => o !== option)
-          : [option];
+        const newMarked = allowsMultiple
+          ? (q.markedOptions.includes(option)
+              ? q.markedOptions.filter(o => o !== option)
+              : [...q.markedOptions, option].sort())
+          : (q.markedOptions.includes(option)
+              ? q.markedOptions.filter(o => o !== option)
+              : [option]);
         return {
           ...q,
           markedOptions: newMarked,
           isBlank: newMarked.length === 0,
           isMultiple: newMarked.length > 1,
+          isAmbiguous: false,
           needsReview: false,
           confidence: 100,
         };
@@ -1418,8 +1440,8 @@ export const ScanPapersPage: React.FC = () => {
         ref={containerRef}
         className={
           isFullScreen && cameraActive
-            ? "fixed inset-0 z-50 bg-black flex flex-col justify-between overflow-hidden select-none"
-            : "relative w-full aspect-[3/4] sm:aspect-[9/16] min-h-[480px] max-h-[76vh] rounded-3xl overflow-hidden bg-slate-950 shadow-2xl border-4 border-slate-800 flex items-center justify-center select-none"
+            ? "fixed inset-0 z-50 bg-black flex flex-col justify-between overflow-hidden select-none pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
+            : "relative w-full aspect-[3/4] sm:aspect-[9/16] min-h-[380px] sm:min-h-[480px] max-h-[76vh] rounded-3xl overflow-hidden bg-slate-950 shadow-2xl border-4 border-slate-800 flex items-center justify-center select-none"
         }
       >
         {/* Continuous Video Feed Element - Always rendered (opacity-0 when idle, never display:none)
@@ -2087,7 +2109,7 @@ export const ScanPapersPage: React.FC = () => {
                             {item.confidence}%
                           </span>
                           <span className="text-[10px] font-bold text-amber-700 dark:text-amber-400 bg-amber-100/70 dark:bg-amber-950/50 px-1.5 py-0.5 rounded border border-amber-300 dark:border-amber-700">
-                            Key: {item.correct.join(',')}
+                            Key: {item.isExcluded ? 'Excluded' : item.hasAnswerKey === false || item.correct.length === 0 ? 'No Key' : item.correct.join(',')}
                           </span>
                         </div>
                       </div>

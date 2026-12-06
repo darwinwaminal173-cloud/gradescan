@@ -4,7 +4,12 @@
 // ==============================================================================
 
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
-import { offlineSync } from '@/services/offlineSync';
+import {
+  offlineSync,
+  normalizeExamAnswerRow,
+  insertMissingExamAnswers,
+  isTransientNetworkError,
+} from '@/services/offlineSync';
 import { 
   ClassRoom, 
   Student, 
@@ -34,6 +39,23 @@ export async function getAuthUserId(): Promise<string> {
     throw new Error('Authentication required. Please sign in to access GradeScan.');
   }
   return session.user.id;
+}
+
+// Tracks partially saved exam_results rows (where exam_results succeeded but exam_answers failed)
+// so manual retries resume inserting missing answers instead of duplicating exam_results.
+const partialSavedResults = new Map<string, any>();
+
+function buildResultRetryKey(
+  quizId: string,
+  teacherId: string,
+  studentId: string | null,
+  rawStudentNumber: string | null | undefined,
+  rawLrn: string | null | undefined,
+  totalScore: number
+): string | null {
+  const identifier = studentId || rawStudentNumber || rawLrn;
+  if (!identifier) return null;
+  return `${quizId}::${teacherId}::${identifier}::${totalScore}`;
 }
 
 export const db = {
@@ -709,7 +731,9 @@ export const db = {
       student: r.students,
       quiz: r.quizzes,
       answers: Array.isArray(r.exam_answers)
-        ? [...r.exam_answers].sort((a: any, b: any) => a.question_number - b.question_number)
+        ? r.exam_answers
+            .map((a: any) => normalizeExamAnswerRow(a))
+            .sort((a: ExamAnswer, b: ExamAnswer) => a.question_number - b.question_number)
         : [],
     }));
   },
@@ -731,11 +755,15 @@ export const db = {
       throw error;
     }
 
-    return data || [];
+    return (data || [])
+      .map((a: any) => normalizeExamAnswerRow(a))
+      .sort((a: ExamAnswer, b: ExamAnswer) => a.question_number - b.question_number);
   },
 
   /**
    * Persists a scanned exam result and its individual question answers to Supabase.
+   * Explicitly throws or safely queues when exam_answers fail, preventing silent data loss
+   * and preventing duplicate exam_results / exam_answers rows across retries.
    */
   async saveExamResult(
     result: Omit<ExamResult, 'id' | 'scanned_at' | 'updated_at'>, 
@@ -765,7 +793,16 @@ export const db = {
       payload.raw_lrn = result.raw_lrn.trim();
     }
 
-    const queueOfflineFallback = (): ExamResult => {
+    const partialKey = buildResultRetryKey(
+      payload.quiz_id,
+      teacherId,
+      cleanStudentId,
+      payload.raw_student_number,
+      payload.raw_lrn,
+      payload.total_score
+    );
+
+    const queueOfflineFallback = (existingResultId?: string, lastError?: string): ExamResult => {
       const nowIso = new Date().toISOString();
       const queued = offlineSync.enqueueOfflineResult(
         {
@@ -773,67 +810,122 @@ export const db = {
           scanned_at: nowIso,
           updated_at: nowIso,
         },
-        answers || []
+        answers || [],
+        { existingResultId, lastError }
       );
       if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('gradescan:result_saved', { detail: { resultId: queued.id, offline: true } }));
+        window.dispatchEvent(new CustomEvent('gradescan:result_saved', { detail: { resultId: existingResultId || queued.id, offline: true } }));
       }
       return {
         ...payload,
-        id: queued.id,
+        id: existingResultId || queued.id,
         scanned_at: nowIso,
         updated_at: nowIso,
       };
     };
 
     if (!offlineSync.isOnline() || !isSupabaseConfigured) {
-      return queueOfflineFallback();
+      const cachedPartial = partialKey ? partialSavedResults.get(partialKey) : undefined;
+      return queueOfflineFallback(cachedPartial?.id);
     }
 
-    let insertedResult: any = null;
-    let resErr: any = null;
-    try {
-      const resp = await supabase
-        .from('exam_results')
-        .insert([payload])
-        .select()
-        .single();
-      insertedResult = resp.data;
-      resErr = resp.error;
-    } catch (networkErr: any) {
-      const msg = String(networkErr?.message || networkErr || '');
-      if (/fetch|network|offline|timeout/i.test(msg)) {
-        return queueOfflineFallback();
+    // Reuse existing exam_results row if an earlier save already persisted the header
+    // and only exam_answers needs retry completion (verified live against DB).
+    const existingQueued = offlineSync.findPendingBySignature(
+      payload.quiz_id,
+      cleanStudentId,
+      payload.raw_student_number,
+      payload.raw_lrn,
+      payload.total_score
+    );
+    const candidateExistingId: string | undefined =
+      existingQueued?.existingResultId ||
+      (partialKey ? partialSavedResults.get(partialKey)?.id : undefined);
+
+    let insertedResult: any = undefined;
+    if (candidateExistingId) {
+      try {
+        const { data: existingRow } = await supabase
+          .from('exam_results')
+          .select('*')
+          .eq('id', candidateExistingId)
+          .single();
+        if (existingRow) {
+          insertedResult = existingRow;
+        } else if (partialKey) {
+          partialSavedResults.delete(partialKey);
+        }
+      } catch {
+        if (partialKey) partialSavedResults.delete(partialKey);
       }
-      throw networkErr;
     }
 
-    if (resErr && /fetch|network|failed to fetch|load failed/i.test(resErr.message || '')) {
-      return queueOfflineFallback();
+    if (!insertedResult) {
+      let resErr: any = null;
+      try {
+        const resp = await supabase
+          .from('exam_results')
+          .insert([payload])
+          .select()
+          .single();
+        insertedResult = resp.data;
+        resErr = resp.error;
+      } catch (networkErr: any) {
+        if (isTransientNetworkError(networkErr)) {
+          return queueOfflineFallback(undefined, String(networkErr?.message || networkErr));
+        }
+        throw networkErr;
+      }
+
+      if (resErr && isTransientNetworkError(resErr)) {
+        return queueOfflineFallback(undefined, resErr.message);
+      }
+
+      if (resErr || !insertedResult) {
+        console.error('Supabase saveExamResult error:', resErr?.message);
+        throw resErr || new Error('Failed to insert exam result');
+      }
     }
 
-    if (resErr || !insertedResult) {
-      console.error('Supabase saveExamResult error:', resErr?.message);
-      throw resErr || new Error('Failed to insert exam result');
-    }
-
-    // Insert associated question answer bubbles
+    // Insert associated itemized question answers (explicitly throwing on failure & deduping retries)
     if (answers && answers.length > 0) {
-      const answersToInsert = answers.map(a => {
-        const { id, result_id, ...cleanAns } = (a as any);
-        return {
-          ...cleanAns,
-          result_id: insertedResult.id,
-        };
-      });
+      try {
+        await insertMissingExamAnswers(insertedResult.id, answers);
+      } catch (ansErr: any) {
+        const errMsg = ansErr?.message || String(ansErr) || 'Failed to insert itemized exam answers';
+        console.error('Supabase exam_answers insert error:', errMsg);
 
-      const { error: ansErr } = await supabase
-        .from('exam_answers')
-        .insert(answersToInsert);
+        if (isTransientNetworkError(ansErr) || !offlineSync.isOnline()) {
+          if (partialKey) {
+            partialSavedResults.delete(partialKey);
+          }
+          offlineSync.enqueueOfflineResult(
+            {
+              ...payload,
+              scanned_at: insertedResult.scanned_at || new Date().toISOString(),
+              updated_at: insertedResult.updated_at || new Date().toISOString(),
+            },
+            answers,
+            { existingResultId: insertedResult.id, lastError: errMsg }
+          );
+          throw new Error(
+            `Exam score was saved (${insertedResult.id}), but itemized answers failed to sync (${errMsg}) and were queued for retry without duplicating the score record.`
+          );
+        }
 
-      if (ansErr) {
-        console.error('Supabase exam_answers insert error:', ansErr.message);
+        if (partialKey) {
+          partialSavedResults.set(partialKey, insertedResult);
+        }
+
+        throw new Error(`Failed to save itemized exam answers: ${errMsg}`);
       }
+    }
+
+    if (partialKey) {
+      partialSavedResults.delete(partialKey);
+    }
+    if (existingQueued) {
+      offlineSync.removePendingRecord(existingQueued.id);
     }
 
     // Dispatch global event for reactive UI updates

@@ -36,6 +36,8 @@ export const ExamResultsPage: React.FC = () => {
   const [selectedResult, setSelectedResult] = useState<ExamResult | null>(null);
   const [isDetailOpen, setIsDetailOpen] = useState(false);
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
+  const [answersLoading, setAnswersLoading] = useState(false);
+  const [answersError, setAnswersError] = useState<string | null>(null);
 
   useEffect(() => {
     loadData();
@@ -48,15 +50,22 @@ export const ExamResultsPage: React.FC = () => {
 
   const handleInspectResult = async (r: ExamResult) => {
     setSelectedResult(r);
+    setAnswersError(null);
     setIsDetailOpen(true);
     if (!r.answers || r.answers.length === 0) {
+      setAnswersLoading(true);
       try {
         const answers = await db.getExamAnswers(r.id);
-        if (answers && answers.length > 0) {
-          setSelectedResult(prev => prev && prev.id === r.id ? { ...prev, answers } : prev);
+        setSelectedResult(prev => (prev && prev.id === r.id ? { ...prev, answers } : prev));
+        if (answers.length > 0) {
+          setResults(prev => prev.map(item => (item.id === r.id ? { ...item, answers } : item)));
         }
-      } catch (err) {
+      } catch (err: any) {
+        const msg = err?.message || 'Unable to load itemized question responses.';
         console.warn('Could not fetch exam answers:', err);
+        setAnswersError(msg);
+      } finally {
+        setAnswersLoading(false);
       }
     }
   };
@@ -72,6 +81,11 @@ export const ExamResultsPage: React.FC = () => {
       setResults(res);
       setQuizzes(qList);
       setClasses(cList);
+      setSelectedResult(prev => {
+        if (!prev) return prev;
+        const updated = res.find(item => item.id === prev.id);
+        return updated || prev;
+      });
     } catch (e) {
       console.error(e);
     } finally {
@@ -334,7 +348,18 @@ export const ExamResultsPage: React.FC = () => {
             )}
 
             {/* Answer Item Breakdown Table with Consistent Color Coding */}
-            {selectedResult.answers && selectedResult.answers.length > 0 && (
+            {answersLoading ? (
+              <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 text-center text-xs text-slate-500">
+                Loading itemized question responses...
+              </div>
+            ) : answersError ? (
+              <div className="p-3 rounded-xl border border-red-200 dark:border-red-900/50 bg-red-50/70 dark:bg-red-950/30 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2">
+                <span>Could not load itemized responses: {answersError}</span>
+                <Button variant="outline" size="sm" onClick={() => selectedResult && handleInspectResult(selectedResult)}>
+                  Retry
+                </Button>
+              </div>
+            ) : selectedResult.answers && selectedResult.answers.length > 0 ? (
               <div>
                 <div className="flex items-center justify-between mb-2">
                   <h4 className="text-xs font-bold text-slate-700 dark:text-slate-300">Item Responses</h4>
@@ -347,7 +372,7 @@ export const ExamResultsPage: React.FC = () => {
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 max-h-60 overflow-y-auto pr-1">
                   {selectedResult.answers.map((a) => (
                     <div
-                      key={a.id}
+                      key={`${a.id || 'ans'}-${a.question_number}`}
                       className={`p-2.5 rounded-xl border text-xs flex items-center justify-between transition-all ${
                         a.is_correct
                           ? 'border-emerald-300 bg-emerald-50/60 dark:bg-emerald-950/20 text-emerald-950 dark:text-emerald-100'
@@ -368,17 +393,21 @@ export const ExamResultsPage: React.FC = () => {
                           )}
                         </div>
                         <div className="text-[11px] text-slate-600 dark:text-slate-400">
-                          Marked: <span className={`font-black ${a.is_correct ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-700 dark:text-rose-400'}`}>{a.marked_options.join('') || '—'}</span>
+                          Marked: <span className={`font-black ${a.is_correct ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-700 dark:text-rose-400'}`}>{a.marked_options.join(', ') || '—'}</span>
                         </div>
                       </div>
                       <div className="text-right flex flex-col items-end gap-1">
                         <span className="text-[10px] font-bold text-amber-800 dark:text-amber-300 bg-amber-100/80 dark:bg-amber-950/60 px-1.5 py-0.5 rounded border border-amber-300 dark:border-amber-700">
-                          Key: {a.correct_options?.join('') || '—'}
+                          Key: {a.correct_options?.join(', ') || '—'}
                         </span>
                       </div>
                     </div>
                   ))}
                 </div>
+              </div>
+            ) : (
+              <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 text-xs text-slate-500 text-center">
+                No itemized question responses saved for this scan yet.
               </div>
             )}
           </div>

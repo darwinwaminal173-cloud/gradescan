@@ -633,7 +633,13 @@ export async function downloadAnswerSheetPDF(config: AnswerSheetConfig): Promise
   const blobUrl = URL.createObjectURL(blob);
 
   let shared = false;
-  const isMobile = typeof navigator !== 'undefined' && /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const isAppleTouchDevice =
+    typeof navigator !== 'undefined' &&
+    (/iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
+  const isMobile =
+    isAppleTouchDevice ||
+    /Android|webOS|BlackBerry|IEMobile|Opera Mini/i.test(ua);
 
   // If on mobile and Web Share API is available, share the actual PDF file directly
   if (isMobile && typeof navigator !== 'undefined' && 'canShare' in navigator) {

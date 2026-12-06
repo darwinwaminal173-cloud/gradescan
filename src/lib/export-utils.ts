@@ -576,7 +576,8 @@ export function exportCompleteReportToPDF(options: {
   }
 
   const suffix = sectionFocus === 'all' ? 'report' : sectionFocus.replace(/-/g, '_');
-  doc.save(`${sanitizeFilename(title)}_gradescan_${suffix}.pdf`);
+  const filename = `${sanitizeFilename(title)}_gradescan_${suffix}.pdf`;
+  void saveOrSharePdf(doc, filename, title);
 }
 
 /**
@@ -704,7 +705,11 @@ export function exportIndividualStudentPDF(
     });
   }
 
-  doc.save(`${sanitizeFilename(row.studentName)}_${sanitizeFilename(row.quizTitle)}_report.pdf`);
+  void saveOrSharePdf(
+    doc,
+    `${sanitizeFilename(row.studentName)}_${sanitizeFilename(row.quizTitle)}_report.pdf`,
+    `${row.studentName} - ${row.quizTitle}`
+  );
 }
 
 /**
@@ -764,13 +769,51 @@ function formatStudentRows(rows: any[]): Array<Omit<Student, 'id' | 'created_at'
   });
 }
 
+function isAppleMobileBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+
+async function shareFileOnIOS(blob: Blob, filename: string, title: string): Promise<'shared' | 'aborted' | 'unsupported'> {
+  if (!isAppleMobileBrowser() || typeof navigator === 'undefined' || !('canShare' in navigator)) {
+    return 'unsupported';
+  }
+  try {
+    const file = new File([blob], filename, { type: blob.type || 'application/octet-stream' });
+    if (navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file], title });
+      return 'shared';
+    }
+  } catch (err: any) {
+    if (err?.name === 'AbortError') return 'aborted';
+    console.warn('[export-utils] iOS Share Sheet fallback:', err);
+  }
+  return 'unsupported';
+}
+
+async function saveOrSharePdf(doc: jsPDF, filename: string, title: string): Promise<void> {
+  const pdfBlob = new Blob([doc.output('blob')], { type: 'application/pdf' });
+  const shareStatus = await shareFileOnIOS(pdfBlob, filename, title);
+  if (shareStatus === 'shared' || shareStatus === 'aborted') {
+    return;
+  }
+  doc.save(filename);
+}
+
 function downloadBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  void (async () => {
+    const shareStatus = await shareFileOnIOS(blob, filename, filename);
+    if (shareStatus === 'shared' || shareStatus === 'aborted') {
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  })();
 }

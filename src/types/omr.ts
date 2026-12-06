@@ -64,6 +64,7 @@ export interface QuestionScanResult {
   markedOptions: string[];
   isMultiple: boolean;
   isBlank: boolean;
+  isAmbiguous?: boolean;
   confidence: number;
   needsReview?: boolean;
   bubbleDetails: BubbleDetectionResult[];
@@ -97,6 +98,8 @@ export interface GradingEvaluation {
   correctCount: number;
   incorrectCount: number;
   unansweredCount: number;
+  missingKeyCount?: number;
+  needsReviewCount?: number;
   passed: boolean;
   itemResults: {
     questionNumber: number;
@@ -106,6 +109,7 @@ export interface GradingEvaluation {
     pointsAwarded: number;
     isBonus: boolean;
     isExcluded: boolean;
+    hasAnswerKey?: boolean;
     confidence: number;
     isMultiple: boolean;
     isBlank: boolean;

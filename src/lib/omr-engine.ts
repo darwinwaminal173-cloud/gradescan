@@ -183,7 +183,8 @@ export function getQuestionBubbleCoordinates(totalQuestions: number, optionsCoun
  * Fast algorithm (< 3ms) that prevents blurry auto-captures.
  */
 export function measureSharpness(ctx: CanvasRenderingContext2D, width: number, height: number): number {
-  const step = 4;
+  const step = 3;
+  if (width < 3 || height < 3) return 0;
   const imgData = ctx.getImageData(0, 0, width, height);
   const data = imgData.data;
 
@@ -191,15 +192,15 @@ export function measureSharpness(ctx: CanvasRenderingContext2D, width: number, h
   let sumSq = 0;
   let count = 0;
 
-  for (let y = step; y < height - step; y += step) {
-    for (let x = step; x < width - step; x += step) {
+  for (let y = 1; y < height - 1; y += step) {
+    for (let x = 1; x < width - 1; x += step) {
       const i = (y * width + x) * 4;
       const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
 
-      const iUp = ((y - step) * width + x) * 4;
-      const iDown = ((y + step) * width + x) * 4;
-      const iLeft = (y * width + (x - step)) * 4;
-      const iRight = (y * width + (x + step)) * 4;
+      const iUp = ((y - 1) * width + x) * 4;
+      const iDown = ((y + 1) * width + x) * 4;
+      const iLeft = (y * width + (x - 1)) * 4;
+      const iRight = (y * width + (x + 1)) * 4;
 
       const lumUp = 0.299 * data[iUp] + 0.587 * data[iUp + 1] + 0.114 * data[iUp + 2];
       const lumDown = 0.299 * data[iDown] + 0.587 * data[iDown + 1] + 0.114 * data[iDown + 2];
@@ -266,53 +267,66 @@ interface MarkerCandidate {
  */
 export function findCornersOpenCv(canvas: HTMLCanvasElement): SheetCornerMarkers | null {
   if (!isOpenCvReady()) return null;
+  let src: any = null;
+  let gray: any = null;
+  let thresh: any = null;
+  let contours: any = null;
+  let hierarchy: any = null;
+
   try {
     const cv = window.cv;
     const width = canvas.width;
     const height = canvas.height;
-    const src = cv.imread(canvas);
-    const gray = new cv.Mat();
+    src = cv.imread(canvas);
+    gray = new cv.Mat();
     cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
 
-    const thresh = new cv.Mat();
+    thresh = new cv.Mat();
     cv.adaptiveThreshold(gray, thresh, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY_INV, 25, 10);
 
-    const contours = new cv.MatVector();
-    const hierarchy = new cv.Mat();
+    contours = new cv.MatVector();
+    hierarchy = new cv.Mat();
     cv.findContours(thresh, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
 
-    const candidates: { x: number; y: number; area: number; solidity: number }[] = [];
-    const minArea = (width * 0.012) * (width * 0.012);
-    const maxArea = (width * 0.078) * (width * 0.078);
+    interface OpenCvCandidate {
+      x: number;
+      y: number;
+      area: number;
+      solidity: number;
+      score: number;
+    }
+
+    const candidates: OpenCvCandidate[] = [];
+    const baseSpan = Math.min(width, height);
+    const expectedMarkerArea = (baseSpan * 0.035) * (baseSpan * 0.035);
+    const minArea = (baseSpan * 0.012) * (baseSpan * 0.012);
+    const maxArea = (baseSpan * 0.078) * (baseSpan * 0.078);
 
     for (let i = 0; i < contours.size(); i++) {
       const cnt = contours.get(i);
-      const area = cv.contourArea(cnt);
-      if (area >= minArea && area <= maxArea) {
-        const rect = cv.boundingRect(cnt);
-        const aspect = rect.width / (rect.height || 1);
-        const rectArea = rect.width * rect.height;
-        const solidity = rectArea > 0 ? area / rectArea : 0;
-        if (aspect >= 0.65 && aspect <= 1.55 && solidity >= 0.55) {
-          const moments = cv.moments(cnt);
-          if (moments.m00 > 0) {
-            candidates.push({
-              x: moments.m10 / moments.m00,
-              y: moments.m01 / moments.m00,
-              area,
-              solidity,
-            });
+      try {
+        const area = cv.contourArea(cnt);
+        if (area >= minArea && area <= maxArea) {
+          const rect = cv.boundingRect(cnt);
+          const aspect = rect.width / (rect.height || 1);
+          const rectArea = rect.width * rect.height;
+          const solidity = rectArea > 0 ? area / rectArea : 0;
+          if (aspect >= 0.65 && aspect <= 1.55 && solidity >= 0.60) {
+            const moments = cv.moments(cnt);
+            if (moments.m00 > 0) {
+              const cx = moments.m10 / moments.m00;
+              const cy = moments.m01 / moments.m00;
+              const sizeRatio = Math.max(area, expectedMarkerArea) / Math.max(1, Math.min(area, expectedMarkerArea));
+              const squareness = 1 - Math.min(0.4, Math.abs(1 - aspect) * 0.4);
+              const score = (solidity * squareness) / (1 + Math.log2(Math.max(1, sizeRatio)) * 0.35);
+              candidates.push({ x: cx, y: cy, area, solidity, score });
+            }
           }
         }
+      } finally {
+        cnt.delete();
       }
-      cnt.delete();
     }
-
-    src.delete();
-    gray.delete();
-    thresh.delete();
-    contours.delete();
-    hierarchy.delete();
 
     if (candidates.length < 4) return null;
 
@@ -327,10 +341,25 @@ export function findCornersOpenCv(canvas: HTMLCanvasElement): SheetCornerMarkers
       return null;
     }
 
-    const tl = tlC.reduce((best, c) => Math.hypot(c.x, c.y) < Math.hypot(best.x, best.y) ? c : best);
-    const tr = trC.reduce((best, c) => Math.hypot(c.x - width, c.y) < Math.hypot(best.x - width, best.y) ? c : best);
-    const br = brC.reduce((best, c) => Math.hypot(c.x - width, c.y - height) < Math.hypot(best.x - width, best.y - height) ? c : best);
-    const bl = blC.reduce((best, c) => Math.hypot(c.x, c.y - height) < Math.hypot(best.x, best.y - height) ? c : best);
+    const pickCorner = (list: OpenCvCandidate[], rx: number, ry: number): OpenCvCandidate =>
+      list.reduce((best, c) => {
+        const cScore = c.score * (1000 / (Math.hypot(c.x - rx, c.y - ry) + 100));
+        const bScore = best.score * (1000 / (Math.hypot(best.x - rx, best.y - ry) + 100));
+        return cScore > bScore ? c : best;
+      });
+
+    const tl = pickCorner(tlC, 0, 0);
+    const tr = pickCorner(trC, width, 0);
+    const br = pickCorner(brC, width, height);
+    const bl = pickCorner(blC, 0, height);
+
+    // Reject wildly mismatched marker areas across the 4 corners (e.g., stray glyph vs solid square)
+    const areas = [tl.area, tr.area, br.area, bl.area];
+    const minPickedArea = Math.min(...areas);
+    const maxPickedArea = Math.max(...areas);
+    if (minPickedArea <= 0 || maxPickedArea / minPickedArea > 3.5) {
+      return null;
+    }
 
     const corners: SheetCornerMarkers = {
       topLeft: { x: tl.x, y: tl.y },
@@ -339,11 +368,116 @@ export function findCornersOpenCv(canvas: HTMLCanvasElement): SheetCornerMarkers
       bottomLeft: { x: bl.x, y: bl.y },
     };
 
-    return validateCornersGeometry(corners, width, height) ? corners : null;
+    if (!validateCornersGeometry(corners, width, height)) {
+      return null;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (ctx && !verifySolidCornerMarkers(ctx, corners, width, height)) {
+      return null;
+    }
+
+    return corners;
   } catch (err) {
     console.warn('[omr-engine] OpenCV corner extraction error, falling back:', err);
     return null;
+  } finally {
+    try { src?.delete?.(); } catch { /* ignore */ }
+    try { gray?.delete?.(); } catch { /* ignore */ }
+    try { thresh?.delete?.(); } catch { /* ignore */ }
+    try { contours?.delete?.(); } catch { /* ignore */ }
+    try { hierarchy?.delete?.(); } catch { /* ignore */ }
   }
+}
+
+/**
+ * Verifies that all four detected corner coordinates sit on genuine solid dark fiducial squares
+ * rather than hollow outlines, text glyphs, QR finder rings, or bright paper reflections.
+ */
+export function verifySolidCornerMarkers(
+  ctx: CanvasRenderingContext2D,
+  corners: SheetCornerMarkers,
+  width: number,
+  height: number
+): boolean {
+  const { topLeft: tl, topRight: tr, bottomRight: br, bottomLeft: bl } = corners;
+  const topW = Math.hypot(tr.x - tl.x, tr.y - tl.y);
+  const botW = Math.hypot(br.x - bl.x, br.y - bl.y);
+  const leftH = Math.hypot(bl.x - tl.x, bl.y - tl.y);
+  const rightH = Math.hypot(br.x - tr.x, br.y - tr.y);
+
+  // Estimate sheet scale from the shorter sheet side (875 canonical units between marker centers)
+  const shortSpan = Math.min((topW + botW) / 2, (leftH + rightH) / 2);
+  const markerHalf = Math.max(4, shortSpan * (17.5 / 875));
+  const coreR = Math.max(2, Math.round(markerHalf * 0.55));
+  const ringInner = Math.max(coreR + 3, Math.round(markerHalf * 1.65));
+  const ringOuter = Math.max(ringInner + 4, Math.round(markerHalf * 2.6));
+
+  const points = [tl, tr, br, bl];
+  for (const pt of points) {
+    const cx = Math.round(pt.x);
+    const cy = Math.round(pt.y);
+    if (cx < 0 || cx >= width || cy < 0 || cy >= height) return false;
+
+    const x0 = Math.max(0, cx - ringOuter);
+    const y0 = Math.max(0, cy - ringOuter);
+    const x1 = Math.min(width, cx + ringOuter + 1);
+    const y1 = Math.min(height, cy + ringOuter + 1);
+    const rw = Math.max(1, x1 - x0);
+    const rh = Math.max(1, y1 - y0);
+
+    const data = ctx.getImageData(x0, y0, rw, rh).data;
+    const coreSq = coreR * coreR;
+    const ringMinSq = ringInner * ringInner;
+    const ringMaxSq = ringOuter * ringOuter;
+
+    let coreLumSum = 0;
+    let coreCount = 0;
+    const ringLums: number[] = [];
+    const coreLums: number[] = [];
+
+    for (let py = y0; py < y1; py++) {
+      const dy = py - cy;
+      const ly = py - y0;
+      for (let px = x0; px < x1; px++) {
+        const dx = px - cx;
+        const dSq = dx * dx + dy * dy;
+        const idx = (ly * rw + (px - x0)) * 4;
+        const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+
+        if (dSq <= coreSq) {
+          coreLumSum += lum;
+          coreCount++;
+          coreLums.push(lum);
+        } else if (dSq >= ringMinSq && dSq <= ringMaxSq) {
+          ringLums.push(lum);
+        }
+      }
+    }
+
+    if (coreCount < 4) return false;
+
+    let localPaperLum = 220;
+    if (ringLums.length > 0) {
+      ringLums.sort((a, b) => a - b);
+      localPaperLum = ringLums[Math.min(ringLums.length - 1, Math.floor(ringLums.length * 0.75))];
+    }
+
+    const coreMeanLum = coreLumSum / coreCount;
+    const contrastDrop = localPaperLum - coreMeanLum;
+    const darkThresh = Math.min(165, localPaperLum * 0.75);
+    let darkCount = 0;
+    for (const lum of coreLums) {
+      if (lum < darkThresh) darkCount++;
+    }
+    const coreDarkRatio = darkCount / coreCount;
+
+    if (coreMeanLum >= localPaperLum * 0.72 || contrastDrop < 28 || coreDarkRatio < 0.55) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 /**
@@ -354,7 +488,7 @@ export function validateCornersGeometry(corners: SheetCornerMarkers, width: numb
 
   const topW = Math.hypot(tr.x - tl.x, tr.y - tl.y);
   const botW = Math.hypot(br.x - bl.x, br.y - bl.y);
-  const leftH = Math.hypot(bl.x - tl.x, bl.y - bl.y);
+  const leftH = Math.hypot(bl.x - tl.x, bl.y - tl.y);
   const rightH = Math.hypot(br.x - tr.x, br.y - tr.y);
 
   // Must have minimum width and height (at least 25% of frame)
@@ -367,12 +501,25 @@ export function validateCornersGeometry(corners: SheetCornerMarkers, width: numb
     return false;
   }
 
-  // Sheet aspect ratio H/W should be roughly portrait (supports A4 ~1.414 & Letter ~1.294 with perspective)
+  // Opposite edges must stay within realistic perspective keystone bounds
+  const widthSymmetry = Math.min(topW, botW) / Math.max(topW, botW || 1);
+  const heightSymmetry = Math.min(leftH, rightH) / Math.max(leftH, rightH || 1);
+  if (widthSymmetry < 0.55 || heightSymmetry < 0.55) {
+    return false;
+  }
+
+  // Convex quadrilateral check (clockwise screen order: tl -> tr -> br -> bl)
+  const cross = (a: Point, b: Point, c: Point) => (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+  if (cross(tl, tr, br) <= 0 || cross(tr, br, bl) <= 0 || cross(br, bl, tl) <= 0 || cross(bl, tl, tr) <= 0) {
+    return false;
+  }
+
+  // Sheet aspect ratio H/W should match A4/Letter portrait [0.85..2.20] or 90/270 deg landscape [0.45..0.85)
   const avgW = (topW + botW) / 2;
   const avgH = (leftH + rightH) / 2;
   const aspect = avgH / (avgW || 1);
 
-  if (aspect < 0.85 || aspect > 2.20) {
+  if (aspect < 0.45 || aspect > 2.20) {
     return false;
   }
 
@@ -380,8 +527,34 @@ export function validateCornersGeometry(corners: SheetCornerMarkers, width: numb
 }
 
 /**
+ * Rotates corner correspondences -90 degrees when a detected sheet quad is wider than tall
+ * (90° CW or 270° CW / 90° CCW landscape capture) so warping preserves A4/Letter portrait
+ * proportions without stretching; subsequent 180° inversion check resolves CW vs CCW.
+ */
+export function orientCornersForCanonical(corners: SheetCornerMarkers): SheetCornerMarkers {
+  const topW = Math.hypot(corners.topRight.x - corners.topLeft.x, corners.topRight.y - corners.topLeft.y);
+  const botW = Math.hypot(corners.bottomRight.x - corners.bottomLeft.x, corners.bottomRight.y - corners.bottomLeft.y);
+  const leftH = Math.hypot(corners.bottomLeft.x - corners.topLeft.x, corners.bottomLeft.y - corners.topLeft.y);
+  const rightH = Math.hypot(corners.bottomRight.x - corners.topRight.x, corners.bottomRight.y - corners.topRight.y);
+
+  const avgW = (topW + botW) / 2;
+  const avgH = (leftH + rightH) / 2;
+
+  if (avgW > avgH * 1.08) {
+    return {
+      topLeft: corners.topRight,
+      topRight: corners.bottomRight,
+      bottomRight: corners.bottomLeft,
+      bottomLeft: corners.topLeft,
+    };
+  }
+  return corners;
+}
+
+/**
  * Searches the 4 outer corner quadrants of the video frame or photo for the solid black square fiducials.
- * Uses OpenCV.js when available, with resilient local quadrant-adaptive thresholding as native engine.
+ * Uses OpenCV.js when available, validating all four solid markers before accepting and safely
+ * falling back to local quadrant-adaptive native detection on failure.
  */
 export function findRegistrationCorners(
   ctx: CanvasRenderingContext2D, 
@@ -391,11 +564,26 @@ export function findRegistrationCorners(
   // 1. If OpenCV is ready and canvas is accessible, try OpenCV contour detection first
   if (ctx.canvas && isOpenCvReady()) {
     const cvCorners = findCornersOpenCv(ctx.canvas);
-    if (cvCorners) return cvCorners;
+    if (
+      cvCorners &&
+      validateCornersGeometry(cvCorners, width, height) &&
+      verifySolidCornerMarkers(ctx, cvCorners, width, height)
+    ) {
+      return cvCorners;
+    }
+    console.warn('[omr-engine] OpenCV corner detection failed validation, falling back to native detector.');
   }
 
   // 2. Native quadrant-adaptive thresholding engine
-  return findRegistrationCornersNative(ctx, width, height);
+  const nativeCorners = findRegistrationCornersNative(ctx, width, height);
+  if (
+    nativeCorners &&
+    validateCornersGeometry(nativeCorners, width, height) &&
+    verifySolidCornerMarkers(ctx, nativeCorners, width, height)
+  ) {
+    return nativeCorners;
+  }
+  return null;
 }
 
 /**
@@ -410,11 +598,12 @@ export function findRegistrationCornersNative(
   const data = imgData.data;
 
   // Expected marker size range in current frame
-  // Markers are 35px in 1000px canonical width (~3.5% of width)
-  const expectedSize = Math.max(10, Math.round(width * 0.035));
+  // Markers are 35px per 1000px short sheet span (~3.5% of min(width, height))
+  const shortSide = Math.min(width, height);
+  const expectedSize = Math.max(10, Math.round(shortSide * 0.035));
   const minSize = Math.max(5, Math.round(expectedSize * 0.4));
   const maxSize = Math.round(expectedSize * 2.5);
-  const edgePad = Math.max(2, Math.min(8, Math.round(width * 0.005)));
+  const edgePad = Math.max(2, Math.min(8, Math.round(shortSide * 0.005)));
 
   // Quadrant boundaries: outer 36% of frame gives ample margin for rotation and perspective tilt
   const qW = Math.floor(width * 0.36);
@@ -438,7 +627,7 @@ export function findRegistrationCornersNative(
       }
     }
     const quadAvgLum = quadLumSum / (quadCount || 1);
-    const localDarkThresh = Math.max(30, Math.min(115, quadAvgLum * 0.58));
+    const localDarkThresh = Math.max(32, Math.min(140, quadAvgLum * 0.60));
 
     const roiW = maxX - minX;
     const roiH = maxY - minY;
@@ -528,7 +717,7 @@ export function findRegistrationCornersNative(
 
                 const sizeDev = Math.abs((bW + bH) / 2 - expectedSize) / expectedSize;
                 const squareness = 1 - Math.min(0.4, Math.abs(1 - aspect) * 0.35);
-                const score = (1000 / (distToCorner + 80)) * (1 - sizeDev * 0.25) * fillDensity * squareness;
+                const score = (1000 / (distToCorner + 80)) * (1 - sizeDev * 0.25) * (fillDensity * fillDensity) * squareness;
                 candidates.push({ x: cx, y: cy, size: (bW + bH) / 2, score });
               }
             }
@@ -737,7 +926,7 @@ export function warpSheetToCanonical(
   const canonicalCentroids = getCornerMarkerCentroids();
 
   // 1. Check if OpenCV is loaded and available
-  if (window.cv && window.cv.matFromArray && window.cv.warpPerspective) {
+  if (typeof window !== 'undefined' && window.cv && window.cv.matFromArray && window.cv.warpPerspective) {
     try {
       const cv = window.cv;
       const srcMat = cv.imread(sourceCanvas);
@@ -791,73 +980,155 @@ export function sampleBubbleFill(
   centerY: number, 
   radius: number
 ): { fillRatio: number; contrast: number; rawMeanLum: number; basePaperLum: number } {
-  const r = Math.round(radius);
+  const r = Math.max(2, Math.round(radius));
   const cx = Math.round(centerX);
   const cy = Math.round(centerY);
 
-  // Sample bounding box of the bubble plus outer baseline paper ring
+  // Sample bounding box of the bubble plus outer baseline paper ring (clamped safely to canvas bounds)
   const sampleR = r + 4;
-  const side = sampleR * 2;
-  const imgData = ctx.getImageData(cx - sampleR, cy - sampleR, side, side);
+  const maxW = ctx.canvas?.width || CANONICAL_WIDTH;
+  const maxH = ctx.canvas?.height || CANONICAL_HEIGHT;
+  const readX0 = Math.max(0, cx - sampleR);
+  const readY0 = Math.max(0, cy - sampleR);
+  const readX1 = Math.min(maxW, cx + sampleR);
+  const readY1 = Math.min(maxH, cy + sampleR);
+  const readW = Math.max(1, readX1 - readX0);
+  const readH = Math.max(1, readY1 - readY0);
+
+  const imgData = ctx.getImageData(readX0, readY0, readW, readH);
   const data = imgData.data;
+
+  const innerThresholdSq = (r * 0.72) * (r * 0.72);
+  const glyphInnerRadiusSq = (r * 0.40) * (r * 0.40);
+  const outerMinSq = (r + 2) * (r + 2);
+  const outerMaxSq = sampleR * sampleR;
 
   let innerLumSum = 0;
   let innerTotalPixels = 0;
-  let outerLuminanceSum = 0;
-  let outerCount = 0;
+  const outerLums: number[] = [];
 
-  // First pass: measure inner luminance and outer local paper baseline
-  for (let dy = -sampleR; dy < sampleR; dy++) {
-    for (let dx = -sampleR; dx < sampleR; dx++) {
+  // First pass: measure inner luminance and collect outer local paper pixels
+  for (let py = readY0; py < readY1; py++) {
+    const dy = py - cy;
+    const localY = py - readY0;
+    for (let px = readX0; px < readX1; px++) {
+      const dx = px - cx;
       const distSq = dx * dx + dy * dy;
-      const idx = ((dy + sampleR) * side + (dx + sampleR)) * 4;
+      const localX = px - readX0;
+      const idx = (localY * readW + localX) * 4;
       const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
 
-      // Inner bubble region (inside 70% of radius to avoid the printed circle outline)
-      if (distSq <= (r * 0.70) * (r * 0.70)) {
+      if (distSq <= innerThresholdSq) {
         innerLumSum += lum;
         innerTotalPixels++;
-      }
-      // Outer surrounding baseline paper ring
-      else if (distSq >= (r + 1.5) * (r + 1.5) && distSq <= sampleR * sampleR) {
-        outerLuminanceSum += lum;
-        outerCount++;
+      } else if (distSq >= outerMinSq && distSq <= outerMaxSq) {
+        outerLums.push(lum);
       }
     }
   }
 
-  const basePaperLum = outerCount > 0 ? outerLuminanceSum / outerCount : 220;
+  // Use 75th percentile of outer ring so slight student over-shading or adjacent strokes
+  // cannot drag down the local paper baseline luminance.
+  let basePaperLum = 220;
+  if (outerLums.length > 0) {
+    outerLums.sort((a, b) => a - b);
+    basePaperLum = outerLums[Math.min(outerLums.length - 1, Math.floor(outerLums.length * 0.75))];
+  }
   const meanInnerLum = innerTotalPixels > 0 ? innerLumSum / innerTotalPixels : basePaperLum;
 
-  // Second pass: count dark pixels relative to the local baseline paper luminance
-  // Shaded pencil or pen marks are significantly darker than surrounding paper
-  const localDarkDelta = Math.max(22, basePaperLum * 0.18);
+  // Second pass: measure both binary dark ratio and continuous annular luminance contrast.
+  // Evaluating the outer interior annulus (outside center glyph A-E / 0-9) ensures:
+  // 1. Blank dark printed letters in the center do not outscore lighter graphite pencil marks.
+  // 2. Real HB/No.2 pencil marks with moderate gray reflectance are still captured accurately.
+  const localDarkDelta = Math.max(20, basePaperLum * 0.17);
   const markThresh = Math.max(30, basePaperLum - localDarkDelta);
 
   let innerDarkPixels = 0;
-  for (let dy = -sampleR; dy < sampleR; dy++) {
-    for (let dx = -sampleR; dx < sampleR; dx++) {
+  let annularPixels = 0;
+  let annularDarkPixels = 0;
+  let annularLumSum = 0;
+  let annularSoftSum = 0;
+  let centerPixels = 0;
+  let centerDarkPixels = 0;
+  let centerLumSum = 0;
+  const noiseFloor = Math.max(12, basePaperLum * 0.08);
+  const softSpan = Math.max(28, basePaperLum * 0.28);
+
+  for (let py = readY0; py < readY1; py++) {
+    const dy = py - cy;
+    const localY = py - readY0;
+    for (let px = readX0; px < readX1; px++) {
+      const dx = px - cx;
       const distSq = dx * dx + dy * dy;
-      if (distSq <= (r * 0.70) * (r * 0.70)) {
-        const idx = ((dy + sampleR) * side + (dx + sampleR)) * 4;
+      if (distSq <= innerThresholdSq) {
+        const localX = px - readX0;
+        const idx = (localY * readW + localX) * 4;
         const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-        if (lum < markThresh) {
-          innerDarkPixels++;
+        const isDark = lum < markThresh;
+        if (isDark) innerDarkPixels++;
+
+        if (distSq > glyphInnerRadiusSq) {
+          annularPixels++;
+          annularLumSum += lum;
+          if (isDark) annularDarkPixels++;
+          const drop = basePaperLum - lum;
+          if (drop > noiseFloor) {
+            annularSoftSum += Math.min(1, (drop - noiseFloor) / softSpan);
+          }
+        } else {
+          centerPixels++;
+          centerLumSum += lum;
+          if (isDark) centerDarkPixels++;
         }
       }
     }
   }
 
   const darkRatio = innerTotalPixels > 0 ? innerDarkPixels / innerTotalPixels : 0;
+  const annularDarkRatio = annularPixels > 0 ? annularDarkPixels / annularPixels : darkRatio;
+  const annularMeanLum = annularPixels > 0 ? annularLumSum / annularPixels : meanInnerLum;
+  const annularDarknessDelta = Math.max(0, (basePaperLum - annularMeanLum) / Math.max(1, basePaperLum));
+  const annularSoftMean = annularPixels > 0 ? annularSoftSum / annularPixels : 0;
   const darknessDelta = Math.max(0, (basePaperLum - meanInnerLum) / Math.max(1, basePaperLum));
 
-  // Combined fill ratio: accounts for dark pixel proportion and overall darkness drop
-  // Blank bubbles with light letter glyphs produce < 0.12 fillRatio
-  // Shaded bubbles with pencil or ink produce > 0.35 fillRatio
-  const fillRatio = Math.min(1.0, darkRatio * 0.65 + darknessDelta * 0.35 * 1.5);
+  const centerDarkRatio = centerPixels > 0 ? centerDarkPixels / centerPixels : 0;
+  const centerMeanLum = centerPixels > 0 ? centerLumSum / centerPixels : basePaperLum;
+  const centerDarknessDelta = Math.max(0, (basePaperLum - centerMeanLum) / Math.max(1, basePaperLum));
+
+  // Distinguish a genuine center-only HB pencil mark (dense graphite covering >= 78% of
+  // the center disk) from thin/slightly-blurred printed center glyphs and erased smudges.
+  const isCenterOnlyMark =
+    centerPixels >= 10 &&
+    centerDarkRatio >= 0.78 &&
+    centerDarknessDelta >= 0.25;
+
+  // Blend annular pixel darkness (immune to blank printed letter glyphs) with soft pencil response.
+  // Small faint smudges (softMean ~ 0.14) stay distinguishable from solid blank bubbles (< 0.05).
+  const effectiveDarkRatio = annularPixels >= 12
+    ? Math.max(annularDarkRatio, annularSoftMean * 0.65)
+    : darkRatio;
+  const effectiveDelta = annularPixels >= 12
+    ? Math.max(annularDarknessDelta, darknessDelta * 0.85)
+    : darknessDelta;
+
+  let fillRatio = Math.min(1.0, effectiveDarkRatio * 0.65 + effectiveDelta * 0.35 * 1.6);
+
+  if (isCenterOnlyMark) {
+    const centerFillScore = Math.min(
+      0.52,
+      centerDarkRatio * 0.28 + centerDarknessDelta * 0.38
+    );
+    fillRatio = Math.max(fillRatio, centerFillScore);
+  } else if (annularPixels >= 16 && annularDarkRatio < 0.08 && annularDarknessDelta < 0.065 && annularSoftMean < 0.06) {
+    // Protect against blank printed letters (bold center glyphs) triggering false positives:
+    // If the outer interior annulus has clean paper contrast (< 7% drop and negligible dark pixels)
+    // and the center lacks dense solid coverage, interior darkness is only the printed letter label.
+    fillRatio = Math.min(fillRatio, Math.max(0.03, annularDarknessDelta + annularSoftMean * 0.5));
+  }
+
   const contrast = Math.max(0, (basePaperLum - 100) / 140);
 
-  return { fillRatio, contrast, rawMeanLum: meanInnerLum, basePaperLum };
+  return { fillRatio, contrast, rawMeanLum: annularPixels >= 12 ? annularMeanLum : meanInnerLum, basePaperLum };
 }
 
 /**
@@ -1003,39 +1274,45 @@ export function scanQuestionBubbles(
     }
 
     // Decision Logic:
-    // Configurable calibrated thresholds
+    // Calibrated absolute thresholds + within-question sibling baseline comparison
     const BLANK_THRESH = 0.18;
     const LIGHT_PENCIL_THRESH = 0.22;
     const SHADED_THRESH = 0.28;
 
-    // 1. Is Blank?
-    const isBlank = highestFill < BLANK_THRESH;
+    const sortedFills = bubbleDetails.map(b => b.fillRatio).sort((a, b) => a - b);
+    const lowHalfCount = Math.max(1, Math.floor(sortedFills.length / 2));
+    const rowBaselineFill =
+      sortedFills.slice(0, lowHalfCount).reduce((sum, val) => sum + val, 0) / lowHalfCount;
+    const relativeLift = highestFill - rowBaselineFill;
+    const margin = highestFill - secondHighestFill;
+
+    // A faint pencil mark that clearly stands out above sibling blank options in the same row
+    // is NEVER silently discarded as Unanswered — mark it as tentative/uncertain for Manual Review.
+    const isFaintStandout =
+      highestFill < BLANK_THRESH &&
+      ((highestFill >= 0.145 && relativeLift >= 0.08 && margin >= 0.045) ||
+        (highestFill >= 0.09 && relativeLift >= 0.055 && margin >= 0.045));
+
+    const isBlank = highestFill < BLANK_THRESH && !isFaintStandout;
 
     // 2. Is Multiple?
-    // Detects when student shaded 2 or more options.
-    // If student cleanly erased an answer, the erased mark has residual fill (~0.18-0.23)
-    // while the intended mark has >= 0.38, giving margin > 0.14.
-    // If margin <= 0.12 and secondHighest >= 0.22, or both >= 0.28, it is a multi-mark!
-    const margin = highestFill - secondHighestFill;
+    // Detects when student shaded 2 or more options (including dual light-pencil marks),
+    // while using the score margin (highestFill - secondHighestFill) so a heavy intended
+    // mark paired with an imperfectly erased residual (~0.28-0.38) is not misread as multi-mark.
+    const MULTI_STRONG_SECOND_THRESH = 0.45;
     const isMultiple = !isBlank && (
-      (secondHighestFill >= LIGHT_PENCIL_THRESH && margin <= 0.12) ||
-      (secondHighestFill >= SHADED_THRESH)
+      (secondHighestFill >= LIGHT_PENCIL_THRESH && margin <= 0.14) ||
+      (secondHighestFill >= SHADED_THRESH && margin <= 0.26) ||
+      (secondHighestFill >= MULTI_STRONG_SECOND_THRESH) ||
+      (secondHighestFill >= 0.175 && (secondHighestFill - rowBaselineFill) >= 0.10 && margin <= 0.08)
     );
-
-    // 3. Ambiguous / Uncertain Mark?
-    // Faint mark (0.18 - 0.25) or close competition between choices
-    const isAmbiguous = !isBlank && !isMultiple && (
-      (highestFill < LIGHT_PENCIL_THRESH + 0.03) ||
-      (margin < 0.10 && highestFill < 0.35)
-    );
-
-    const needsReview = isMultiple || isAmbiguous;
 
     const markedOptions: string[] = [];
     if (!isBlank) {
       if (isMultiple) {
+        const multiThresh = secondHighestFill < LIGHT_PENCIL_THRESH ? 0.175 : LIGHT_PENCIL_THRESH;
         bubbleDetails.forEach(b => {
-          if (b.fillRatio >= LIGHT_PENCIL_THRESH) {
+          if (b.fillRatio >= multiThresh) {
             b.isMarked = true;
             markedOptions.push(b.optionLabel);
           }
@@ -1047,10 +1324,33 @@ export function scanQuestionBubbles(
       }
     }
 
+    // 3. Ambiguous / Uncertain Mark?
+    // - Faint pencil mark (0.125 - 0.25) or close competition between choices
+    // - Near-blank smudge right below BLANK_THRESH with partial elevation -> send to Manual Review
+    // - Multi-mark where any marked option is faint (< SHADED_THRESH) or poorly separated from unmarked options
+    let isAmbiguous = false;
+    if (isBlank) {
+      isAmbiguous = highestFill >= 0.145 && relativeLift >= 0.065;
+    } else if (isFaintStandout) {
+      isAmbiguous = true;
+    } else if (isMultiple) {
+      const markedFills = bubbleDetails.filter(b => b.isMarked).map(b => b.fillRatio);
+      const unmarkedFills = bubbleDetails.filter(b => !b.isMarked).map(b => b.fillRatio);
+      const minMarked = markedFills.length > 0 ? Math.min(...markedFills) : 0;
+      const maxUnmarked = unmarkedFills.length > 0 ? Math.max(...unmarkedFills) : 0;
+      isAmbiguous = minMarked < SHADED_THRESH || (minMarked - maxUnmarked) < 0.12;
+    } else {
+      isAmbiguous = (highestFill < LIGHT_PENCIL_THRESH + 0.03) || (margin < 0.10 && highestFill < 0.35);
+    }
+
+    const needsReview = isMultiple || isAmbiguous;
+
     // Calibrated Confidence Calculation
     let confidence = 98;
     if (isMultiple) {
       confidence = 30;
+    } else if (isAmbiguous && isBlank) {
+      confidence = 52;
     } else if (isAmbiguous) {
       confidence = Math.max(35, Math.min(58, Math.round(42 + margin * 100)));
     } else if (!isBlank) {
@@ -1062,6 +1362,7 @@ export function scanQuestionBubbles(
       markedOptions,
       isMultiple,
       isBlank,
+      isAmbiguous,
       needsReview,
       confidence,
       bubbleDetails,
@@ -1082,23 +1383,33 @@ export function checkAndCorrectInvertedSheet(canvas: HTMLCanvasElement): boolean
   const w = canvas.width;
   const h = canvas.height;
 
-  // Top header area (y: 80 to 280) vs Bottom footer area (y: h - 280 to h - 80)
-  const topImg = ctx.getImageData(100, 80, w - 200, 200).data;
-  const botImg = ctx.getImageData(100, h - 280, w - 200, 200).data;
+  // Compare top header band (y: 45..225) vs symmetric upside-down header zone at bottom (y: h-225..h-45)
+  // using local adaptive baseline luminance so uneven bottom shadows never trigger false 180-deg flips.
+  const countAdaptiveDark = (band: Uint8ClampedArray): number => {
+    const lums: number[] = [];
+    for (let i = 0; i < band.length; i += 16) {
+      lums.push(0.299 * band[i] + 0.587 * band[i + 1] + 0.114 * band[i + 2]);
+    }
+    if (lums.length === 0) return 0;
+    const sorted = [...lums].sort((a, b) => a - b);
+    const localPaperLum = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.75))];
+    const darkThresh = Math.max(30, localPaperLum * 0.55);
+    let darkCount = 0;
+    for (const lum of lums) {
+      if (lum < darkThresh) darkCount++;
+    }
+    return darkCount;
+  };
 
-  let topDark = 0;
-  let botDark = 0;
-  for (let i = 0; i < topImg.length; i += 16) {
-    const lum = 0.299 * topImg[i] + 0.587 * topImg[i + 1] + 0.114 * topImg[i + 2];
-    if (lum < 160) topDark++;
-  }
-  for (let i = 0; i < botImg.length; i += 16) {
-    const lum = 0.299 * botImg[i] + 0.587 * botImg[i + 1] + 0.114 * botImg[i + 2];
-    if (lum < 160) botDark++;
-  }
+  const bandHeight = Math.min(100, Math.floor(h * 0.08));
+  const topImg = ctx.getImageData(100, 45, w - 200, bandHeight).data;
+  const botImg = ctx.getImageData(100, h - 45 - bandHeight, w - 200, bandHeight).data;
 
-  // If bottom has much more dark content than top, the sheet was held upside down
-  if (botDark > topDark * 1.8 && botDark > 500) {
+  const topDark = countAdaptiveDark(topImg);
+  const botDark = countAdaptiveDark(botImg);
+
+  // If bottom margin/header zone has much denser dark content than top header zone, sheet was inverted 180 deg
+  if (botDark > topDark * 1.8 && botDark > 300) {
     const tempCanvas = document.createElement('canvas');
     tempCanvas.width = w;
     tempCanvas.height = h;
@@ -1150,11 +1461,19 @@ export async function processOMRCanvas(
   const canCtx = canonicalCanvas.getContext('2d')!;
 
   if (corners) {
-    warpSheetToCanonical(sourceCanvas, corners, canonicalCanvas);
+    const orientedCorners = orientCornersForCanonical(corners);
+    warpSheetToCanonical(sourceCanvas, orientedCorners, canonicalCanvas);
     checkAndCorrectInvertedSheet(canonicalCanvas);
   } else {
-    // If corners not cleanly detected, scale image into canonical canvas for direct scanning
-    canCtx.drawImage(sourceCanvas, 0, 0, CANONICAL_WIDTH, CANONICAL_HEIGHT);
+    // Preserve aspect ratio instead of stretching unaligned landscape/misframed uploads
+    canCtx.fillStyle = '#ffffff';
+    canCtx.fillRect(0, 0, CANONICAL_WIDTH, CANONICAL_HEIGHT);
+    const fitScale = Math.min(CANONICAL_WIDTH / Math.max(1, width), CANONICAL_HEIGHT / Math.max(1, height));
+    const drawW = Math.round(width * fitScale);
+    const drawH = Math.round(height * fitScale);
+    const offsetX = Math.round((CANONICAL_WIDTH - drawW) / 2);
+    const offsetY = Math.round((CANONICAL_HEIGHT - drawH) / 2);
+    canCtx.drawImage(sourceCanvas, offsetX, offsetY, drawW, drawH);
   }
 
   // 4. Extract Student ID / LRN Number
@@ -1168,7 +1487,29 @@ export async function processOMRCanvas(
   } = extractStudentNumber(canCtx);
 
   // 5. Scan Question Bubbles
-  const questions = scanQuestionBubbles(canCtx, totalQuestions, optionsCount);
+  const rawQuestions = scanQuestionBubbles(canCtx, totalQuestions, optionsCount);
+
+  // Never trust an unaligned or severely blurry scan without manual review
+  const cornersDetected = Boolean(corners);
+  const questions = rawQuestions.map(q => {
+    if (!cornersDetected) {
+      return {
+        ...q,
+        isAmbiguous: true,
+        needsReview: true,
+        confidence: Math.min(q.confidence, 20),
+      };
+    }
+    if (isBlurry) {
+      return {
+        ...q,
+        isAmbiguous: true,
+        needsReview: true,
+        confidence: Math.min(q.confidence, 45),
+      };
+    }
+    return q;
+  });
 
   // 6. Calculate overall confidence score
   const avgConf = Math.round(
@@ -1214,22 +1555,75 @@ export function gradeScannedAnswers(
   let correctCount = 0;
   let incorrectCount = 0;
   let unansweredCount = 0;
+  let missingKeyCount = 0;
+  let needsReviewCount = 0;
+
+  const normalizeOptions = (opts: string[] | undefined | null): string[] => {
+    if (!Array.isArray(opts)) return [];
+    return Array.from(
+      new Set(opts.map(o => String(o).trim().toUpperCase()).filter(Boolean))
+    ).sort();
+  };
 
   const itemResults = scanResults.map(scan => {
     const key = answerKeys.find(k => k.question_number === scan.questionNumber);
-    const correctOpts = key?.correct_options || ['A'];
-    const points = key?.points ?? quiz.default_points_per_question;
+    const correctOpts = normalizeOptions(key?.correct_options);
+    const points = Number.isFinite(key?.points) ? Number(key!.points) : quiz.default_points_per_question;
     const isBonus = key?.is_bonus ?? false;
     const isExcluded = key?.is_excluded ?? false;
+    const hasAnswerKey = isExcluded || correctOpts.length > 0;
 
-    if (!isExcluded) {
-      if (!isBonus) {
-        maxScore += points;
+    if (!isExcluded && !isBonus) {
+      maxScore += points;
+    }
+
+    if (isExcluded) {
+      const markedOpts = scan.isBlank ? [] : normalizeOptions(scan.markedOptions);
+      return {
+        questionNumber: scan.questionNumber,
+        marked: markedOpts,
+        correct: correctOpts,
+        isCorrect: false,
+        pointsAwarded: 0,
+        isBonus,
+        isExcluded: true,
+        hasAnswerKey: true,
+        confidence: scan.confidence,
+        isMultiple: scan.isMultiple && markedOpts.length > 1,
+        isBlank: scan.isBlank || markedOpts.length === 0,
+        needsReview: false,
+      };
+    }
+
+    // Never assume a fallback answer when no key exists for this question
+    if (!hasAnswerKey) {
+      missingKeyCount++;
+      needsReviewCount++;
+      const markedOpts = scan.isBlank ? [] : normalizeOptions(scan.markedOptions);
+      const isBlankItem = scan.isBlank || markedOpts.length === 0;
+      if (isBlankItem) {
+        unansweredCount++;
       }
+      return {
+        questionNumber: scan.questionNumber,
+        marked: markedOpts,
+        correct: [],
+        isCorrect: false,
+        pointsAwarded: 0,
+        isBonus,
+        isExcluded: false,
+        hasAnswerKey: false,
+        confidence: scan.confidence,
+        isMultiple: !isBlankItem && (scan.isMultiple || markedOpts.length > 1),
+        isBlank: isBlankItem,
+        needsReview: true,
+      };
     }
 
     if (scan.isBlank) {
       unansweredCount++;
+      const blankNeedsReview = Boolean(scan.needsReview || scan.isAmbiguous);
+      if (blankNeedsReview) needsReviewCount++;
       return {
         questionNumber: scan.questionNumber,
         marked: [],
@@ -1237,31 +1631,45 @@ export function gradeScannedAnswers(
         isCorrect: false,
         pointsAwarded: 0,
         isBonus,
-        isExcluded,
+        isExcluded: false,
+        hasAnswerKey: true,
         confidence: scan.confidence,
         isMultiple: false,
         isBlank: true,
-        needsReview: false,
+        needsReview: blankNeedsReview,
       };
     }
 
-    // Uncertain or multiple-mark answers are never counted as correct unless confirmed
-    const isCorrect = !scan.isMultiple && !scan.needsReview && scan.markedOptions.some(opt => correctOpts.includes(opt));
+    const markedOpts = normalizeOptions(scan.markedOptions);
+    const isMultiKey = correctOpts.length > 1;
+    const isExactMatch =
+      correctOpts.length > 0 &&
+      markedOpts.length === correctOpts.length &&
+      correctOpts.every((opt, idx) => markedOpts[idx] === opt);
 
-    if (isExcluded) {
-      return {
-        questionNumber: scan.questionNumber,
-        marked: scan.markedOptions,
-        correct: correctOpts,
-        isCorrect,
-        pointsAwarded: 0,
-        isBonus,
-        isExcluded: true,
-        confidence: scan.confidence,
-        isMultiple: scan.isMultiple,
-        isBlank: false,
-        needsReview: scan.needsReview,
-      };
+    // Uncertain / low-confidence / unaligned / ambiguous marks are NEVER awarded points automatically.
+    // Note: cleanly shaded multi-answer items (isMultiKey && !scan.isAmbiguous) keep confidence=30
+    // for compatibility with multi-mark scanners, so distinguish ambiguous uncertainty explicitly.
+    const hasAmbiguousSignal =
+      scan.isAmbiguous === true ||
+      (!scan.isMultiple && (scan.needsReview === true || scan.confidence < 50));
+
+    // A valid multi-answer match is scored as correct when cleanly detected;
+    // a single-answer question with multiple marks never gets points and goes to manual review.
+    const isValidMultiAnswerMatch = isMultiKey && isExactMatch && !hasAmbiguousSignal;
+    const isCorrect =
+      !hasAmbiguousSignal &&
+      isExactMatch &&
+      (!scan.isMultiple || isValidMultiAnswerMatch);
+
+    const itemNeedsReview =
+      hasAmbiguousSignal ||
+      (!isMultiKey && scan.isMultiple) ||
+      (isMultiKey && scan.isMultiple && !isExactMatch) ||
+      (!isCorrect && Boolean(scan.needsReview) && !isValidMultiAnswerMatch);
+
+    if (itemNeedsReview) {
+      needsReviewCount++;
     }
 
     let awarded = 0;
@@ -1275,16 +1683,17 @@ export function gradeScannedAnswers(
 
     return {
       questionNumber: scan.questionNumber,
-      marked: scan.markedOptions,
+      marked: markedOpts,
       correct: correctOpts,
       isCorrect,
       pointsAwarded: awarded,
       isBonus,
       isExcluded: false,
+      hasAnswerKey: true,
       confidence: scan.confidence,
-      isMultiple: scan.isMultiple,
+      isMultiple: scan.isMultiple || markedOpts.length > 1,
       isBlank: false,
-      needsReview: scan.needsReview,
+      needsReview: itemNeedsReview,
     };
   });
 
@@ -1298,6 +1707,8 @@ export function gradeScannedAnswers(
     correctCount,
     incorrectCount,
     unansweredCount,
+    missingKeyCount,
+    needsReviewCount,
     passed,
     itemResults,
   };

@@ -6,11 +6,15 @@ const config: CapacitorConfig = {
   webDir: 'dist',
   plugins: {
     ScreenOrientation: {
-      // Configure default screen orientation for Android native container
+      // Configure default screen orientation for Android & iOS native containers
     }
   },
+  ios: {
+    contentInset: 'never'
+  },
   server: {
-    androidScheme: 'https'
+    androidScheme: 'https',
+    iosScheme: 'capacitor'
   }
 };
 

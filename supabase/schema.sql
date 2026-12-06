@@ -242,6 +242,7 @@ CREATE TABLE IF NOT EXISTS public.exam_results (
     student_id UUID REFERENCES public.students(id) ON DELETE SET NULL,
     teacher_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
     raw_student_number TEXT, -- Extracted from OMR or manual input
+    raw_lrn TEXT, -- Extracted 12-digit DepEd Learner Reference Number (optional)
     scanned_image_url TEXT,
     total_score NUMERIC(7,2) NOT NULL DEFAULT 0,
     max_score NUMERIC(7,2) NOT NULL DEFAULT 0,
