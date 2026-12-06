@@ -472,7 +472,7 @@ export async function generateAnswerSheetSVG(config: AnswerSheetConfig): Promise
     <rect class="badge" x="0" y="2" width="96" height="22" rx="4" />
     <text class="badge-text" x="48" y="14">GRADESCAN</text>
     <text class="title" x="108" y="20">${escapeXml(title)}</text>
-    <text class="sub" x="0" y="44">Class/Subject: ${escapeXml(className)}   •   Exam Date: ${escapeXml(examDate)}   •   Total Items: ${totalQuestions} Qs (A-D)</text>
+    <text class="sub" x="0" y="44">Class/Subject: ${escapeXml(className)}   •   Exam Date: ${escapeXml(examDate)}   •   Total Items: ${totalQuestions} Qs (A-${String.fromCharCode(64 + optionsCount)})</text>
   </g>
 
   <!-- QR Code -->
@@ -649,13 +649,15 @@ export async function downloadAnswerSheetPDF(config: AnswerSheetConfig): Promise
       }
     } catch (shareErr: any) {
       if (shareErr.name === 'AbortError') {
-        return { success: true, filename, blobUrl, blob, shared: false };
+        URL.revokeObjectURL(blobUrl);
+        return { success: false, filename, blobUrl: '', blob, shared: false };
       }
       console.warn('Web Share failed, proceeding with direct download:', shareErr);
     }
   }
 
   // Fallback: cross-browser anchor download
+  let downloadTriggered = true;
   if (!shared) {
     try {
       const link = document.createElement('a');
@@ -668,7 +670,8 @@ export async function downloadAnswerSheetPDF(config: AnswerSheetConfig): Promise
       document.body.removeChild(link);
     } catch (downloadErr) {
       console.warn('Anchor download fallback: opening in new tab', downloadErr);
-      window.open(blobUrl, '_blank');
+      const opened = window.open(blobUrl, '_blank');
+      downloadTriggered = Boolean(opened);
     }
 
     // Keep blob URL active for 60 seconds to ensure download managers finish
@@ -678,7 +681,7 @@ export async function downloadAnswerSheetPDF(config: AnswerSheetConfig): Promise
   }
 
   return {
-    success: true,
+    success: shared || downloadTriggered,
     filename,
     blobUrl,
     blob,

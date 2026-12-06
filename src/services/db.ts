@@ -3,7 +3,8 @@
 // Permanent Cloud Database & Cross-Device Synchronization Engine
 // ==============================================================================
 
-import { supabase } from '@/lib/supabase';
+import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { offlineSync } from '@/services/offlineSync';
 import { 
   ClassRoom, 
   Student, 
@@ -380,17 +381,72 @@ export const db = {
       .eq('teacher_id', teacherId)
       .order('created_at', { ascending: false });
 
-    if (error) {
-      console.error('Supabase getQuizzes error:', error.message);
-      throw error;
+    if (!error && data) {
+      return data.map((q: any) => {
+        const results = Array.isArray(q.exam_results) ? q.exam_results : [];
+        const avg = results.length > 0
+          ? results.reduce((acc: number, cur: any) => acc + (cur.percentage || 0), 0) / results.length
+          : 0;
+
+        return {
+          id: q.id,
+          teacher_id: q.teacher_id,
+          class_id: q.class_id,
+          title: q.title,
+          description: q.description,
+          exam_date: q.exam_date,
+          total_questions: q.total_questions,
+          options_per_question: q.options_per_question,
+          default_points_per_question: Number(q.default_points_per_question),
+          passing_percentage: Number(q.passing_percentage),
+          sheet_template: q.sheet_template,
+          created_at: q.created_at,
+          updated_at: q.updated_at,
+          class_name: q.classes?.name,
+          results_count: results.length,
+          average_score: Math.round(avg * 10) / 10,
+        };
+      });
     }
 
-    if (!data) return [];
+    // Fallback when PostgREST embedded relation join fails: query core quizzes table directly
+    console.warn('Supabase getQuizzes relational join fallback:', error?.message);
+    const { data: plainQuizzes, error: plainErr } = await supabase
+      .from('quizzes')
+      .select('*')
+      .eq('teacher_id', teacherId)
+      .order('created_at', { ascending: false });
 
-    return data.map((q: any) => {
-      const results = Array.isArray(q.exam_results) ? q.exam_results : [];
-      const avg = results.length > 0
-        ? results.reduce((acc: number, cur: any) => acc + (cur.percentage || 0), 0) / results.length
+    if (plainErr) {
+      console.error('Supabase getQuizzes error:', plainErr.message);
+      throw plainErr;
+    }
+
+    if (!plainQuizzes) return [];
+
+    const [clsRes, resSummary] = await Promise.allSettled([
+      supabase.from('classes').select('id, name').eq('teacher_id', teacherId),
+      supabase.from('exam_results').select('quiz_id, percentage').eq('teacher_id', teacherId),
+    ]);
+
+    const classNameMap = new Map<string, string>();
+    if (clsRes.status === 'fulfilled' && Array.isArray(clsRes.value.data)) {
+      clsRes.value.data.forEach((c: any) => classNameMap.set(c.id, c.name));
+    }
+
+    const resultStatsMap = new Map<string, number[]>();
+    if (resSummary.status === 'fulfilled' && Array.isArray(resSummary.value.data)) {
+      resSummary.value.data.forEach((r: any) => {
+        const list = resultStatsMap.get(r.quiz_id) || [];
+        list.push(Number(r.percentage) || 0);
+        resultStatsMap.set(r.quiz_id, list);
+      });
+    }
+
+    return plainQuizzes.map((q: any) => {
+      const scores = resultStatsMap.get(q.id) || [];
+      const avg = scores.length > 0
+        ? scores.reduce((a, b) => a + b, 0) / scores.length
         : 0;
 
       return {
@@ -407,8 +463,8 @@ export const db = {
         sheet_template: q.sheet_template,
         created_at: q.created_at,
         updated_at: q.updated_at,
-        class_name: q.classes?.name,
-        results_count: results.length,
+        class_name: q.class_id ? classNameMap.get(q.class_id) : undefined,
+        results_count: scores.length,
         average_score: Math.round(avg * 10) / 10,
       };
     });
@@ -709,11 +765,52 @@ export const db = {
       payload.raw_lrn = result.raw_lrn.trim();
     }
 
-    const { data: insertedResult, error: resErr } = await supabase
-      .from('exam_results')
-      .insert([payload])
-      .select()
-      .single();
+    const queueOfflineFallback = (): ExamResult => {
+      const nowIso = new Date().toISOString();
+      const queued = offlineSync.enqueueOfflineResult(
+        {
+          ...payload,
+          scanned_at: nowIso,
+          updated_at: nowIso,
+        },
+        answers || []
+      );
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('gradescan:result_saved', { detail: { resultId: queued.id, offline: true } }));
+      }
+      return {
+        ...payload,
+        id: queued.id,
+        scanned_at: nowIso,
+        updated_at: nowIso,
+      };
+    };
+
+    if (!offlineSync.isOnline() || !isSupabaseConfigured) {
+      return queueOfflineFallback();
+    }
+
+    let insertedResult: any = null;
+    let resErr: any = null;
+    try {
+      const resp = await supabase
+        .from('exam_results')
+        .insert([payload])
+        .select()
+        .single();
+      insertedResult = resp.data;
+      resErr = resp.error;
+    } catch (networkErr: any) {
+      const msg = String(networkErr?.message || networkErr || '');
+      if (/fetch|network|offline|timeout/i.test(msg)) {
+        return queueOfflineFallback();
+      }
+      throw networkErr;
+    }
+
+    if (resErr && /fetch|network|failed to fetch|load failed/i.test(resErr.message || '')) {
+      return queueOfflineFallback();
+    }
 
     if (resErr || !insertedResult) {
       console.error('Supabase saveExamResult error:', resErr?.message);
@@ -761,6 +858,10 @@ export const db = {
     if (error) {
       console.error('Supabase deleteExamResult error:', error.message);
       throw error;
+    }
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('gradescan:result_saved', { detail: { deletedId: id } }));
     }
   },
 

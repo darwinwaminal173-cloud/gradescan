@@ -136,15 +136,24 @@ class CameraService {
   }
 
   /**
-   * Selects the best default camera: prefers rear/back camera on mobile devices.
+   * Selects the best default camera ONLY when a rear/environment camera is positively identified.
+   * Returning '' when device labels are unavailable (e.g. before permission on Android)
+   * allows startCamera() to negotiate facingMode: { ideal: 'environment' } first
+   * instead of locking onto cameras[0] (often the front camera on mobile).
    */
   public selectDefaultCamera(cameras: CameraDeviceInfo[]): string {
     if (cameras.length === 0) return '';
-    const rear = cameras.find(
-      (c) => c.facingMode === 'environment' || c.label.toLowerCase().includes('back') || c.label.toLowerCase().includes('rear')
-    );
+    const rear = cameras.find((c) => {
+      const lower = c.label.toLowerCase();
+      return (
+        c.facingMode === 'environment' ||
+        ((lower.includes('back') || lower.includes('rear') || lower.includes('environment')) &&
+          !lower.includes('front'))
+      );
+    });
     if (rear) return rear.deviceId;
-    return cameras[0].deviceId;
+    if (cameras.length === 1) return cameras[0].deviceId;
+    return '';
   }
 
   /**
@@ -293,27 +302,42 @@ class CameraService {
       videoElement.srcObject = stream;
       videoElement.setAttribute('playsinline', 'true');
       videoElement.setAttribute('webkit-playsinline', 'true');
+      videoElement.playsInline = true;
+      videoElement.autoplay = true;
       videoElement.muted = true;
 
-      // 3. Wait for video metadata to be loaded so dimensions are known
+      // 3. Wait for video metadata / first frame so dimensions are known
       await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          // If metadata takes too long, resolve anyway if video is playing
-          if (videoElement.videoWidth > 0) resolve();
-          else reject(new Error('Camera preview metadata timed out.'));
-        }, 5000);
-
-        const onMetadata = () => {
+        let settled = false;
+        const finish = (err?: Error) => {
+          if (settled) return;
+          settled = true;
           clearTimeout(timeout);
-          videoElement.removeEventListener('loadedmetadata', onMetadata);
-          resolve();
+          videoElement.removeEventListener('loadedmetadata', onReady);
+          videoElement.removeEventListener('loadeddata', onReady);
+          videoElement.removeEventListener('canplay', onReady);
+          if (err) reject(err);
+          else resolve();
         };
 
-        if (videoElement.readyState >= 1 && videoElement.videoWidth > 0) {
-          clearTimeout(timeout);
-          resolve();
+        const timeout = setTimeout(() => {
+          // If metadata takes too long, resolve anyway if video dimensions are available
+          if (videoElement.videoWidth > 0 && videoElement.videoHeight > 0) finish();
+          else finish(new Error('Camera preview metadata timed out.'));
+        }, 5000);
+
+        const onReady = () => {
+          if (videoElement.videoWidth > 0 && videoElement.videoHeight > 0) {
+            finish();
+          }
+        };
+
+        if (videoElement.readyState >= 1 && videoElement.videoWidth > 0 && videoElement.videoHeight > 0) {
+          finish();
         } else {
-          videoElement.addEventListener('loadedmetadata', onMetadata);
+          videoElement.addEventListener('loadedmetadata', onReady);
+          videoElement.addEventListener('loadeddata', onReady);
+          videoElement.addEventListener('canplay', onReady);
         }
       });
 

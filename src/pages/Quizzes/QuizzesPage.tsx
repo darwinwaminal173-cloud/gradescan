@@ -13,7 +13,9 @@ import {
   Calendar, 
   GraduationCap,
   Award,
-  CheckCircle2
+  CheckCircle2,
+  AlertCircle,
+  RefreshCw
 } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
@@ -28,10 +30,12 @@ export const QuizzesPage: React.FC = () => {
   const [quizzes, setQuizzes] = useState<Quiz[]>([]);
   const [classes, setClasses] = useState<ClassRoom[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
 
   // Modals
   const [isCreateOpen, setIsCreateOpen] = useState(false);
+  const [isEditOpen, setIsEditOpen] = useState(false);
   const [isAnswerKeyOpen, setIsAnswerKeyOpen] = useState(false);
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
   const [selectedQuiz, setSelectedQuiz] = useState<Quiz | null>(null);
@@ -55,17 +59,36 @@ export const QuizzesPage: React.FC = () => {
   const loadData = async () => {
     try {
       setLoading(true);
-      const [q, c] = await Promise.all([
+      setLoadError(null);
+      const [qRes, cRes] = await Promise.allSettled([
         db.getQuizzes(),
         db.getClasses(),
       ]);
-      setQuizzes(q);
-      setClasses(c);
-    } catch (e) {
+
+      if (qRes.status === 'fulfilled') {
+        setQuizzes(qRes.value);
+      } else {
+        console.error('Failed to load quizzes:', qRes.reason);
+        setLoadError(qRes.reason?.message || 'Unable to load quizzes from database.');
+      }
+
+      if (cRes.status === 'fulfilled') {
+        setClasses(cRes.value);
+      } else {
+        console.warn('Failed to load classes for quizzes:', cRes.reason);
+      }
+    } catch (e: any) {
       console.error('Failed to load quizzes:', e);
+      setLoadError(e?.message || 'Unable to load quizzes from database.');
     } finally {
       setLoading(false);
     }
+  };
+
+  const resolveTemplate = (totalQ: number): SheetTemplateType => {
+    if (totalQ > 50) return 'standard_100';
+    if (totalQ > 20) return 'standard_50';
+    return 'standard_20';
   };
 
   const handleCreateQuiz = async (e: React.FormEvent) => {
@@ -73,20 +96,17 @@ export const QuizzesPage: React.FC = () => {
     if (!formData.title) return;
 
     try {
-      let template: SheetTemplateType = 'standard_20';
-      if (formData.total_questions > 50) template = 'standard_100';
-      else if (formData.total_questions > 20) template = 'standard_50';
-
+      const totalQ = Number(formData.total_questions);
       const newQuiz = await db.createQuiz({
         class_id: formData.class_id || null,
         title: formData.title,
         description: formData.description || null,
         exam_date: formData.exam_date,
-        total_questions: Number(formData.total_questions),
+        total_questions: totalQ,
         options_per_question: formData.options_per_question,
         default_points_per_question: Number(formData.default_points_per_question),
         passing_percentage: Number(formData.passing_percentage),
-        sheet_template: template,
+        sheet_template: resolveTemplate(totalQ),
       });
 
       setIsCreateOpen(false);
@@ -98,6 +118,46 @@ export const QuizzesPage: React.FC = () => {
       setIsAnswerKeyOpen(true);
     } catch (err: any) {
       alert(err.message || 'Error creating quiz');
+    }
+  };
+
+  const openEditQuiz = (quiz: Quiz) => {
+    setSelectedQuiz(quiz);
+    setFormData({
+      title: quiz.title,
+      description: quiz.description || '',
+      class_id: quiz.class_id || '',
+      exam_date: quiz.exam_date ? String(quiz.exam_date).split('T')[0] : new Date().toISOString().split('T')[0],
+      total_questions: quiz.total_questions,
+      options_per_question: quiz.options_per_question,
+      default_points_per_question: quiz.default_points_per_question,
+      passing_percentage: quiz.passing_percentage,
+    });
+    setIsEditOpen(true);
+  };
+
+  const handleUpdateQuiz = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedQuiz || !formData.title) return;
+
+    try {
+      const totalQ = Number(formData.total_questions);
+      await db.updateQuiz(selectedQuiz.id, {
+        class_id: formData.class_id || null,
+        title: formData.title.trim(),
+        description: formData.description.trim() || null,
+        exam_date: formData.exam_date,
+        total_questions: totalQ,
+        options_per_question: formData.options_per_question,
+        default_points_per_question: Number(formData.default_points_per_question),
+        passing_percentage: Number(formData.passing_percentage),
+        sheet_template: resolveTemplate(totalQ),
+      });
+      setIsEditOpen(false);
+      resetForm();
+      loadData();
+    } catch (err: any) {
+      alert(err.message || 'Error updating quiz');
     }
   };
 
@@ -187,6 +247,21 @@ export const QuizzesPage: React.FC = () => {
         />
       </div>
 
+      {/* Load Error Alert */}
+      {loadError && (
+        <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-800 text-red-900 dark:text-red-100 flex items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
+            <span>
+              <strong>Failed to load quizzes:</strong> {loadError}
+            </span>
+          </div>
+          <Button variant="outline" size="sm" onClick={loadData} leftIcon={<RefreshCw className="w-3.5 h-3.5" />}>
+            Retry
+          </Button>
+        </div>
+      )}
+
       {/* Quizzes Grid */}
       {filtered.length === 0 ? (
         <Card className="text-center py-12 px-6">
@@ -213,6 +288,13 @@ export const QuizzesPage: React.FC = () => {
                 <CardHeader
                   action={
                     <div className="flex items-center gap-1">
+                      <button
+                        onClick={() => openEditQuiz(q)}
+                        className="p-1.5 text-slate-400 hover:text-brand-700 dark:hover:text-brand-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded transition-colors"
+                        title="Edit Quiz"
+                      >
+                        <Edit className="w-4 h-4" />
+                      </button>
                       <button
                         onClick={() => handleDuplicateQuiz(q)}
                         className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded transition-colors"
@@ -411,6 +493,127 @@ export const QuizzesPage: React.FC = () => {
             </Button>
             <Button type="submit" variant="primary" size="sm">
               Create & Set Answer Key →
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Edit Quiz Modal */}
+      <Modal
+        isOpen={isEditOpen}
+        onClose={() => { setIsEditOpen(false); resetForm(); }}
+        title="Edit OMR Quiz / Exam"
+        description="Update quiz details, assigned class, question count, or passing threshold."
+        maxWidth="xl"
+      >
+        <form onSubmit={handleUpdateQuiz} className="space-y-4">
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+              Quiz Title *
+            </label>
+            <input
+              type="text"
+              required
+              value={formData.title}
+              onChange={(e) => setFormData({ ...formData, title: e.target.value })}
+              className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-800 focus:ring-2 focus:ring-blue-500 font-medium"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Assign to Class
+              </label>
+              <select
+                value={formData.class_id}
+                onChange={(e) => setFormData({ ...formData, class_id: e.target.value })}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-800 focus:ring-2 focus:ring-blue-500"
+              >
+                <option value="">Select class...</option>
+                {classes.map(c => (
+                  <option key={c.id} value={c.id}>{c.name}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Examination Date
+              </label>
+              <input
+                type="date"
+                value={formData.exam_date}
+                onChange={(e) => setFormData({ ...formData, exam_date: e.target.value })}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-800 focus:ring-2 focus:ring-blue-500"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Total Questions *
+              </label>
+              <select
+                value={formData.total_questions}
+                onChange={(e) => setFormData({ ...formData, total_questions: parseInt(e.target.value) })}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-800 focus:ring-2 focus:ring-blue-500 font-bold"
+              >
+                <option value={20}>20 Questions</option>
+                <option value={30}>30 Questions</option>
+                <option value={50}>50 Questions</option>
+                <option value={60}>60 Questions</option>
+                <option value={80}>80 Questions</option>
+                <option value={100}>100 Questions</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Options per Q
+              </label>
+              <select
+                value={formData.options_per_question}
+                onChange={(e) => setFormData({ ...formData, options_per_question: parseInt(e.target.value) as any })}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-800 focus:ring-2 focus:ring-blue-500 font-bold"
+              >
+                <option value={4}>4 Options (A-D)</option>
+                <option value={5}>5 Options (A-E)</option>
+                <option value={2}>2 Options (T/F)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Passing Score (%)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={100}
+                value={formData.passing_percentage}
+                onChange={(e) => setFormData({ ...formData, passing_percentage: parseInt(e.target.value) || 60 })}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-800 focus:ring-2 focus:ring-blue-500 font-bold"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+              Description (Optional)
+            </label>
+            <textarea
+              rows={2}
+              value={formData.description}
+              onChange={(e) => setFormData({ ...formData, description: e.target.value })}
+              className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-800 focus:ring-2 focus:ring-blue-500"
+            />
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+            <Button type="button" variant="outline" size="sm" onClick={() => { setIsEditOpen(false); resetForm(); }}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" size="sm">
+              Save Changes
             </Button>
           </div>
         </form>

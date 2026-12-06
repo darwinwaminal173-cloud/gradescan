@@ -281,9 +281,9 @@ export function findCornersOpenCv(canvas: HTMLCanvasElement): SheetCornerMarkers
     const hierarchy = new cv.Mat();
     cv.findContours(thresh, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
 
-    const candidates: { x: number; y: number; area: number }[] = [];
-    const minArea = (width * 0.015) * (width * 0.015);
-    const maxArea = (width * 0.12) * (width * 0.12);
+    const candidates: { x: number; y: number; area: number; solidity: number }[] = [];
+    const minArea = (width * 0.012) * (width * 0.012);
+    const maxArea = (width * 0.078) * (width * 0.078);
 
     for (let i = 0; i < contours.size(); i++) {
       const cnt = contours.get(i);
@@ -291,13 +291,16 @@ export function findCornersOpenCv(canvas: HTMLCanvasElement): SheetCornerMarkers
       if (area >= minArea && area <= maxArea) {
         const rect = cv.boundingRect(cnt);
         const aspect = rect.width / (rect.height || 1);
-        if (aspect >= 0.65 && aspect <= 1.55) {
+        const rectArea = rect.width * rect.height;
+        const solidity = rectArea > 0 ? area / rectArea : 0;
+        if (aspect >= 0.65 && aspect <= 1.55 && solidity >= 0.55) {
           const moments = cv.moments(cnt);
           if (moments.m00 > 0) {
             candidates.push({
               x: moments.m10 / moments.m00,
               y: moments.m01 / moments.m00,
               area,
+              solidity,
             });
           }
         }
@@ -408,9 +411,10 @@ export function findRegistrationCornersNative(
 
   // Expected marker size range in current frame
   // Markers are 35px in 1000px canonical width (~3.5% of width)
-  const expectedSize = Math.max(12, Math.round(width * 0.035));
-  const minSize = Math.max(8, Math.round(expectedSize * 0.45));
+  const expectedSize = Math.max(10, Math.round(width * 0.035));
+  const minSize = Math.max(5, Math.round(expectedSize * 0.4));
   const maxSize = Math.round(expectedSize * 2.5);
+  const edgePad = Math.max(2, Math.min(8, Math.round(width * 0.005)));
 
   // Quadrant boundaries: outer 36% of frame gives ample margin for rotation and perspective tilt
   const qW = Math.floor(width * 0.36);
@@ -436,73 +440,96 @@ export function findRegistrationCornersNative(
     const quadAvgLum = quadLumSum / (quadCount || 1);
     const localDarkThresh = Math.max(30, Math.min(115, quadAvgLum * 0.58));
 
+    const roiW = maxX - minX;
+    const roiH = maxY - minY;
+    const visited = new Uint8Array(roiW * roiH);
     const candidates: MarkerCandidate[] = [];
-    const step = 3;
+    const step = 2;
 
-    // Scan for dark seed pixels
-    for (let y = minY; y < maxY - minSize; y += step * 2) {
-      for (let x = minX; x < maxX - minSize; x += step * 2) {
-        const i = (y * width + x) * 4;
+    for (let y = 0; y < roiH; y += step) {
+      for (let x = 0; x < roiW; x += step) {
+        const vIdx = y * roiW + x;
+        if (visited[vIdx]) continue;
+
+        const gx = minX + x;
+        const gy = minY + y;
+        const i = (gy * width + gx) * 4;
         const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
 
         if (lum < localDarkThresh) {
-          // Measure horizontal extent of dark blob
-          let rW = 0;
-          while (x + rW < maxX && rW < maxSize) {
-            const idx = (y * width + (x + rW)) * 4;
-            const l = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-            if (l >= localDarkThresh + 25) break;
-            rW += step;
-          }
+          // Connected component flood fill for solid fiducial marker
+          let count = 0;
+          let sumX = 0;
+          let sumY = 0;
+          let minBx = gx, maxBx = gx, minBy = gy, maxBy = gy;
 
-          // Measure vertical extent of dark blob
-          let rH = 0;
-          while (y + rH < maxY && rH < maxSize) {
-            const idx = ((y + rH) * width + x) * 4;
-            const l = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-            if (l >= localDarkThresh + 25) break;
-            rH += step;
-          }
+          const stack = [x, y];
+          visited[vIdx] = 1;
 
-          if (rW >= minSize && rW <= maxSize && rH >= minSize && rH <= maxSize) {
-            const aspect = rW / (rH || 1);
-            if (aspect >= 0.65 && aspect <= 1.55) {
-              // Sample solid fill density inside the candidate bounding box
-              let darkPixels = 0;
-              let totalPixels = 0;
-              const subStep = 2;
-              let cXSum = 0;
-              let cYSum = 0;
+          while (stack.length > 0) {
+            const cy = stack.pop()!;
+            const cx = stack.pop()!;
 
-              for (let sy = y; sy < y + rH; sy += subStep) {
-                for (let sx = x; sx < x + rW; sx += subStep) {
-                  const sIdx = (sy * width + sx) * 4;
-                  const sl = 0.299 * data[sIdx] + 0.587 * data[sIdx + 1] + 0.114 * data[sIdx + 2];
-                  if (sl < localDarkThresh + 20) {
-                    darkPixels++;
-                    cXSum += sx;
-                    cYSum += sy;
+            const curGx = minX + cx;
+            const curGy = minY + cy;
+            count++;
+            sumX += curGx;
+            sumY += curGy;
+            if (curGx < minBx) minBx = curGx;
+            if (curGx > maxBx) maxBx = curGx;
+            if (curGy < minBy) minBy = curGy;
+            if (curGy > maxBy) maxBy = curGy;
+
+            const neighbors = [
+              [cx + 2, cy],
+              [cx - 2, cy],
+              [cx, cy + 2],
+              [cx, cy - 2],
+            ];
+
+            for (let n = 0; n < 4; n++) {
+              const nx = neighbors[n][0];
+              const ny = neighbors[n][1];
+              if (nx >= 0 && nx < roiW && ny >= 0 && ny < roiH) {
+                const nIdx = ny * roiW + nx;
+                if (!visited[nIdx]) {
+                  visited[nIdx] = 1;
+                  const ngx = minX + nx;
+                  const ngy = minY + ny;
+                  const nI = (ngy * width + ngx) * 4;
+                  const nLum = 0.299 * data[nI] + 0.587 * data[nI + 1] + 0.114 * data[nI + 2];
+                  if (nLum < localDarkThresh + 18) {
+                    stack.push(nx, ny);
                   }
-                  totalPixels++;
                 }
               }
+            }
+          }
 
-              const fillDensity = darkPixels / (totalPixels || 1);
-              // Fiducial markers are solid black (> 55% dark density)
-              if (fillDensity > 0.55 && darkPixels > 12) {
-                const cx = cXSum / darkPixels;
-                const cy = cYSum / darkPixels;
+          const bW = maxBx - minBx + 1;
+          const bH = maxBy - minBy + 1;
 
-                // Cornerness score: distance to the actual outer corner of the frame
+          if (bW >= minSize && bW <= maxSize && bH >= minSize && bH <= maxSize) {
+            const aspect = bW / (bH || 1);
+            if (aspect >= 0.55 && aspect <= 1.8) {
+              const area = bW * bH;
+              const pixelArea = count * 4;
+              const fillDensity = pixelArea / area;
+
+              if (fillDensity > 0.35 && pixelArea >= minSize * minSize * 0.4) {
+                const cx = sumX / count;
+                const cy = sumY / count;
+
                 let distToCorner = 0;
                 if (cornerType === 'tl') distToCorner = Math.hypot(cx - 0, cy - 0);
                 else if (cornerType === 'tr') distToCorner = Math.hypot(cx - width, cy - 0);
                 else if (cornerType === 'br') distToCorner = Math.hypot(cx - width, cy - height);
                 else if (cornerType === 'bl') distToCorner = Math.hypot(cx - 0, cy - height);
 
-                // Higher score for closer to corner and high solid fill density
-                const score = (1000 / (distToCorner + 40)) * fillDensity;
-                candidates.push({ x: cx, y: cy, size: (rW + rH) / 2, score });
+                const sizeDev = Math.abs((bW + bH) / 2 - expectedSize) / expectedSize;
+                const squareness = 1 - Math.min(0.4, Math.abs(1 - aspect) * 0.35);
+                const score = (1000 / (distToCorner + 80)) * (1 - sizeDev * 0.25) * fillDensity * squareness;
+                candidates.push({ x: cx, y: cy, size: (bW + bH) / 2, score });
               }
             }
           }
@@ -517,10 +544,10 @@ export function findRegistrationCornersNative(
   }
 
   // Detect 4 corner centroids in their respective quadrants
-  const tl = findBestMarkerInROI(10, qW, 10, qH, 'tl');
-  const tr = findBestMarkerInROI(width - qW, width - 10, 10, qH, 'tr');
-  const br = findBestMarkerInROI(width - qW, width - 10, height - qH, height - 10, 'br');
-  const bl = findBestMarkerInROI(10, qW, height - qH, height - 10, 'bl');
+  const tl = findBestMarkerInROI(edgePad, qW, edgePad, qH, 'tl');
+  const tr = findBestMarkerInROI(width - qW, width - edgePad, edgePad, qH, 'tr');
+  const br = findBestMarkerInROI(width - qW, width - edgePad, height - qH, height - edgePad, 'br');
+  const bl = findBestMarkerInROI(edgePad, qW, height - qH, height - edgePad, 'bl');
 
   if (!tl || !tr || !br || !bl) {
     return null;
@@ -835,91 +862,100 @@ export function sampleBubbleFill(
 
 /**
  * Scans all student ID / LRN bubbles and extracts the identification number.
- * Automatically detects whether the sheet uses a 12-digit DepEd LRN or standard 5-digit Student ID.
- * Preserves all digits without truncation.
+ * Automatically detects whether the sheet uses a 12-digit DepEd LRN or standard 5-digit Student ID,
+ * avoiding cross-grid overlap false positives and flagging incomplete/multi-marked columns.
  */
 export function extractStudentNumber(
   ctx: CanvasRenderingContext2D,
   preferredMode?: IdentifierMode
-): { identifier: string; mode: IdentifierMode; lrn?: string; isComplete: boolean; markedCount: number } {
-  // 1. Evaluate 12-digit LRN layout
-  const lrnCoords = getStudentIdBubbleCoordinates('lrn_12');
-  const lrnDigits: string[] = [];
-  let lrnMarkedCount = 0;
+): {
+  identifier: string;
+  mode: IdentifierMode;
+  lrn?: string;
+  isComplete: boolean;
+  markedCount: number;
+  ambiguousCount: number;
+} {
+  const sampleGrid = (mode: IdentifierMode, numCols: number) => {
+    const coords = getStudentIdBubbleCoordinates(mode);
+    const digits: string[] = [];
+    let markedCount = 0;
+    let ambiguousCount = 0;
+    const markedColSet = new Set<number>();
 
-  for (let col = 0; col < 12; col++) {
-    const colBubbles = lrnCoords.filter(b => b.digitColumn === col);
-    let maxFill = -1;
-    let selectedDigit = -1;
+    for (let col = 0; col < numCols; col++) {
+      const colBubbles = coords.filter(b => b.digitColumn === col);
+      let maxFill = -1;
+      let secondFill = -1;
+      let selectedDigit = -1;
 
-    for (const b of colBubbles) {
-      const x = b.normX * CANONICAL_WIDTH;
-      const y = b.normY * CANONICAL_HEIGHT;
-      const r = b.normRadius * CANONICAL_WIDTH;
-      const { fillRatio } = sampleBubbleFill(ctx, x, y, r);
+      for (const b of colBubbles) {
+        const x = b.normX * CANONICAL_WIDTH;
+        const y = b.normY * CANONICAL_HEIGHT;
+        const r = b.normRadius * CANONICAL_WIDTH;
+        const { fillRatio } = sampleBubbleFill(ctx, x, y, r);
 
-      if (fillRatio > maxFill) {
-        maxFill = fillRatio;
-        selectedDigit = b.digitValue;
+        if (fillRatio > maxFill) {
+          secondFill = maxFill;
+          maxFill = fillRatio;
+          selectedDigit = b.digitValue;
+        } else if (fillRatio > secondFill) {
+          secondFill = fillRatio;
+        }
+      }
+
+      if (maxFill > 0.20 && selectedDigit >= 0) {
+        const margin = maxFill - secondFill;
+        if ((secondFill >= 0.22 && margin <= 0.10) || secondFill >= 0.28) {
+          ambiguousCount++;
+        }
+        digits.push(selectedDigit.toString());
+        markedCount++;
+        markedColSet.add(col);
+      } else {
+        digits.push('0');
       }
     }
 
-    if (maxFill > 0.20 && selectedDigit >= 0) {
-      lrnDigits.push(selectedDigit.toString());
-      lrnMarkedCount++;
-    } else {
-      lrnDigits.push('0');
-    }
-  }
+    return { digits, markedCount, ambiguousCount, markedColSet };
+  };
 
-  // 2. Evaluate 5-digit Student ID layout
-  const idCoords = getStudentIdBubbleCoordinates('student_id_5');
-  const idDigits: string[] = [];
-  let idMarkedCount = 0;
+  // 1. Evaluate 12-digit LRN layout & 5-digit Student ID layout
+  const lrnEval = sampleGrid('lrn_12', 12);
+  const idEval = sampleGrid('student_id_5', 5);
 
-  for (let col = 0; col < 5; col++) {
-    const colBubbles = idCoords.filter(b => b.digitColumn === col);
-    let maxFill = -1;
-    let selectedDigit = -1;
+  // Outer LRN columns (0, 1, 2, 9, 10, 11) sit outside the 5-digit bubble columns (x=650..794);
+  // columns 9, 10, 11 are in pure white margin on 5-digit sheets.
+  const outerLrnCols = [0, 1, 2, 9, 10, 11];
+  const outerLrnHits = outerLrnCols.filter(c => lrnEval.markedColSet.has(c)).length;
+  const rightOuterLrnHits = [9, 10, 11].filter(c => lrnEval.markedColSet.has(c)).length;
 
-    for (const b of colBubbles) {
-      const x = b.normX * CANONICAL_WIDTH;
-      const y = b.normY * CANONICAL_HEIGHT;
-      const r = b.normRadius * CANONICAL_WIDTH;
-      const { fillRatio } = sampleBubbleFill(ctx, x, y, r);
+  const isLrnMode =
+    preferredMode === 'lrn_12' ||
+    (preferredMode !== 'student_id_5' &&
+      (lrnEval.markedCount >= 9 ||
+        (lrnEval.markedCount >= 6 && outerLrnHits >= 3 && rightOuterLrnHits >= 1) ||
+        (idEval.markedCount < 4 && lrnEval.markedCount >= 5 && outerLrnHits >= 2)));
 
-      if (fillRatio > maxFill) {
-        maxFill = fillRatio;
-        selectedDigit = b.digitValue;
-      }
-    }
-
-    if (maxFill > 0.20 && selectedDigit >= 0) {
-      idDigits.push(selectedDigit.toString());
-      idMarkedCount++;
-    } else {
-      idDigits.push('0');
-    }
-  }
-
-  // Decide mode: if explicitly requested or if 12-digit LRN has >= 5 filled digits
-  if (preferredMode === 'lrn_12' || (preferredMode !== 'student_id_5' && lrnMarkedCount >= 5)) {
-    const lrnStr = lrnDigits.join('');
-    return { 
-      identifier: lrnStr, 
-      mode: 'lrn_12', 
+  if (isLrnMode) {
+    const lrnStr = lrnEval.digits.join('');
+    return {
+      identifier: lrnStr,
+      mode: 'lrn_12',
       lrn: lrnStr,
-      isComplete: lrnMarkedCount === 12,
-      markedCount: lrnMarkedCount
+      isComplete: lrnEval.markedCount === 12 && lrnEval.ambiguousCount === 0,
+      markedCount: lrnEval.markedCount,
+      ambiguousCount: lrnEval.ambiguousCount,
     };
   }
 
-  const idStr = idDigits.join('');
-  return { 
-    identifier: idStr, 
+  const idStr = idEval.digits.join('');
+  return {
+    identifier: idStr,
     mode: 'student_id_5',
-    isComplete: idMarkedCount === 5,
-    markedCount: idMarkedCount
+    isComplete: idEval.markedCount === 5 && idEval.ambiguousCount === 0,
+    markedCount: idEval.markedCount,
+    ambiguousCount: idEval.ambiguousCount,
   };
 }
 
@@ -1122,7 +1158,14 @@ export async function processOMRCanvas(
   }
 
   // 4. Extract Student ID / LRN Number
-  const { identifier: detectedStudentNumber, mode: detectedIdMode, lrn: detectedLrn } = extractStudentNumber(canCtx);
+  const {
+    identifier: detectedStudentNumber,
+    mode: detectedIdMode,
+    lrn: detectedLrn,
+    isComplete: idIsComplete,
+    markedCount: idMarkedCount,
+    ambiguousCount: idAmbiguousCount,
+  } = extractStudentNumber(canCtx);
 
   // 5. Scan Question Bubbles
   const questions = scanQuestionBubbles(canCtx, totalQuestions, optionsCount);
@@ -1136,6 +1179,9 @@ export async function processOMRCanvas(
     detectedStudentNumber,
     detectedLrn,
     idMode: detectedIdMode,
+    idIsComplete,
+    idMarkedCount,
+    idAmbiguousCount,
     questions,
     overallConfidence: avgConf,
     isBlurry,

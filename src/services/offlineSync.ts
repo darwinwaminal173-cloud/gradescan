@@ -204,6 +204,9 @@ class OfflineSyncService {
 
     this.setPendingQueue(remainingQueue);
     this.isSyncing = false;
+    if (synced > 0 && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('gradescan:result_saved', { detail: { syncedCount: synced } }));
+    }
     return { synced, failed };
   }
 }

@@ -74,6 +74,9 @@ export interface ScannedSheetData {
   detectedStudentNumber: string;
   detectedLrn?: string;
   idMode?: 'student_id_5' | 'lrn_12';
+  idIsComplete?: boolean;
+  idMarkedCount?: number;
+  idAmbiguousCount?: number;
   questions: QuestionScanResult[];
   overallConfidence: number;
   isBlurry: boolean;

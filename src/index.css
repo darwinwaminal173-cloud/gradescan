@@ -1,0 +1,91 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --color-primary: 37 99 235;
+  }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+}
+
+/* Custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 9999px;
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: #334155;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* Print Stylesheet for OMR answer sheets & Analytics Reports */
+@media print {
+  html, body, #root {
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+
+  .no-print,
+  aside,
+  header {
+    display: none !important;
+  }
+
+  main {
+    overflow: visible !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  body.printing-sheet * {
+    visibility: hidden;
+  }
+  body.printing-sheet #printable-sheet,
+  body.printing-sheet #printable-sheet * {
+    visibility: visible;
+  }
+  body.printing-sheet #printable-sheet {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+  }
+
+  /* Fallback when AnswerSheetsPage prints without body class */
+  #printable-sheet, #printable-sheet * {
+    visibility: visible;
+  }
+
+  #printable-report {
+    width: 100% !important;
+    max-width: none !important;
+  }
+
+  #printable-report table {
+    page-break-inside: auto;
+  }
+  #printable-report tr {
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
+}

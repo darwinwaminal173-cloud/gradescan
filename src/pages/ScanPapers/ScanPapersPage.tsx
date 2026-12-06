@@ -121,6 +121,11 @@ export const ScanPapersPage: React.FC = () => {
   const [scannedImageUrl, setScannedImageUrl] = useState<string | null>(null);
   const [savingResult, setSavingResult] = useState(false);
   const [duplicateWarning, setDuplicateWarning] = useState<string | null>(null);
+  const [saveErrorBanner, setSaveErrorBanner] = useState<string | null>(null);
+  const [reviewSaveError, setReviewSaveError] = useState<string | null>(null);
+  const [reviewQuiz, setReviewQuiz] = useState<Quiz | null>(null);
+  const [reviewAnswerKeys, setReviewAnswerKeys] = useState<AnswerKey[]>([]);
+  const [reviewExistingResults, setReviewExistingResults] = useState<ExamResult[]>([]);
   const [sessionRecords, setSessionRecords] = useState<SessionScannedRecord[]>([]);
 
   // References
@@ -134,6 +139,22 @@ export const ScanPapersPage: React.FC = () => {
   const lastCaptureTimeRef = useRef<number>(0);
   const isStartingRef = useRef<boolean>(false);
   const isSavingRef = useRef<boolean>(false);
+  const isMountedRef = useRef<boolean>(true);
+  const cameraActiveRef = useRef<boolean>(false);
+  const isProcessingRef = useRef<boolean>(false);
+  const isReviewOpenRef = useRef<boolean>(false);
+  const isModalPausedRef = useRef<boolean>(false);
+  const selectedQuizRef = useRef<Quiz | null>(null);
+  const answerKeysRef = useRef<AnswerKey[]>([]);
+  const studentsRef = useRef<Student[]>([]);
+  const feedRotationRef = useRef<0 | 90 | 180 | 270>(0);
+  const autoCaptureEnabledRef = useRef<boolean>(true);
+  const autoSaveEnabledRef = useRef<boolean>(true);
+  const soundEnabledRef = useRef<boolean>(true);
+  const selectedDeviceIdRef = useRef<string>('');
+  const facingModeRef = useRef<'environment' | 'user'>('environment');
+  const manualRotationSetRef = useRef<boolean>(false);
+  const cameraSessionRef = useRef<number>(0);
 
   // Stream dimensions, container sizing & hardware rotation states
   const [streamDimensions, setStreamDimensions] = useState<{ width: number; height: number; isPortrait: boolean }>({
@@ -145,16 +166,78 @@ export const ScanPapersPage: React.FC = () => {
   const [manualRotationSet, setManualRotationSet] = useState<boolean>(false);
   const [containerSize, setContainerSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
 
+  // Synchronize refs with React state to prevent stale closures inside RAF loop & async handlers
   useEffect(() => {
+    cameraActiveRef.current = cameraActive;
+  }, [cameraActive]);
+
+  useEffect(() => {
+    isProcessingRef.current = isProcessing;
+  }, [isProcessing]);
+
+  useEffect(() => {
+    isReviewOpenRef.current = isReviewOpen;
+  }, [isReviewOpen]);
+
+  useEffect(() => {
+    isModalPausedRef.current = isReviewOpen || showDiagnosticsModal || showCalibrationModal;
+  }, [isReviewOpen, showDiagnosticsModal, showCalibrationModal]);
+
+  useEffect(() => {
+    selectedQuizRef.current = selectedQuiz;
+  }, [selectedQuiz]);
+
+  useEffect(() => {
+    answerKeysRef.current = answerKeys;
+  }, [answerKeys]);
+
+  useEffect(() => {
+    studentsRef.current = students;
+  }, [students]);
+
+  useEffect(() => {
+    feedRotationRef.current = feedRotation;
+  }, [feedRotation]);
+
+  useEffect(() => {
+    manualRotationSetRef.current = manualRotationSet;
+  }, [manualRotationSet]);
+
+  useEffect(() => {
+    autoCaptureEnabledRef.current = autoCaptureEnabled;
+  }, [autoCaptureEnabled]);
+
+  useEffect(() => {
+    autoSaveEnabledRef.current = autoSaveEnabled;
+  }, [autoSaveEnabled]);
+
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+
+  useEffect(() => {
+    selectedDeviceIdRef.current = selectedDeviceId;
+  }, [selectedDeviceId]);
+
+  useEffect(() => {
+    facingModeRef.current = activeFacingMode;
+  }, [activeFacingMode]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
     loadInitialData();
     enumerateCameras();
 
     // Automatically initialize and launch portrait camera on mount
     const autoStartTimer = setTimeout(() => {
-      startCamera();
+      if (isMountedRef.current) {
+        startCamera();
+      }
     }, 350);
 
     return () => {
+      isMountedRef.current = false;
+      cameraSessionRef.current++;
       clearTimeout(autoStartTimer);
       stopCamera();
     };
@@ -175,7 +258,7 @@ export const ScanPapersPage: React.FC = () => {
     const obs = new ResizeObserver(updateSize);
     obs.observe(containerRef.current);
     return () => obs.disconnect();
-  }, [cameraActive]);
+  }, [cameraActive, isFullScreen]);
 
   useEffect(() => {
     if (selectedQuiz) {
@@ -189,6 +272,7 @@ export const ScanPapersPage: React.FC = () => {
         db.getQuizzes(),
         db.getStudents(),
       ]);
+      if (!isMountedRef.current) return;
       setQuizzes(qList);
       setStudents(sList);
 
@@ -206,6 +290,7 @@ export const ScanPapersPage: React.FC = () => {
   const loadQuizDetails = async (quizId: string) => {
     try {
       const keys = await db.getAnswerKeys(quizId);
+      if (!isMountedRef.current) return;
       setAnswerKeys(keys);
     } catch (e) {
       console.error('Error loading answer keys:', e);
@@ -215,25 +300,36 @@ export const ScanPapersPage: React.FC = () => {
   const enumerateCameras = async () => {
     try {
       const perm = await cameraService.checkPermission();
+      if (!isMountedRef.current) return;
       setActivePermission(perm);
       const cams = await cameraService.getAvailableCameras();
+      if (!isMountedRef.current) return;
       setDevices(cams);
-      if (cams.length > 0 && !selectedDeviceId) {
+      if (cams.length > 0 && !selectedDeviceIdRef.current) {
         const def = cameraService.selectDefaultCamera(cams);
-        setSelectedDeviceId(def);
-        const match = cams.find(c => c.deviceId === def);
-        if (match) setActiveDeviceLabel(match.label);
+        if (def) {
+          selectedDeviceIdRef.current = def;
+          setSelectedDeviceId(def);
+          const match = cams.find(c => c.deviceId === def);
+          if (match) setActiveDeviceLabel(match.label);
+        }
       }
     } catch (e) {
       console.warn('Camera enumeration note:', e);
     }
   };
 
-  const startCamera = async (targetDeviceId?: string) => {
+  const startCamera = async (
+    targetDeviceId?: string,
+    overrideFacingMode?: 'user' | 'environment'
+  ) => {
     if (isStartingRef.current) return;
     isStartingRef.current = true;
+    const sessionId = ++cameraSessionRef.current;
+
     try {
       setCameraError(null);
+      setSaveErrorBanner(null);
       stopCamera();
 
       // 1. Force screen orientation to portrait on mobile/Android devices
@@ -254,17 +350,39 @@ export const ScanPapersPage: React.FC = () => {
         return;
       }
 
-      const devId = targetDeviceId || selectedDeviceId || undefined;
+      const effectiveFacing = overrideFacingMode || facingModeRef.current;
+      // Only lock to exact deviceId when explicitly requested or when already verified
+      // unless explicitly switching facing mode without a resolved targetDeviceId.
+      const devId =
+        targetDeviceId !== undefined
+          ? targetDeviceId || undefined
+          : overrideFacingMode
+          ? undefined
+          : selectedDeviceIdRef.current || undefined;
+
       const streamInfo = await cameraService.startCamera(videoRef.current, {
         deviceId: devId,
-        preferFacingMode: activeFacingMode,
+        preferFacingMode: effectiveFacing,
       });
 
+      if (!isMountedRef.current || cameraSessionRef.current !== sessionId) {
+        // Component unmounted or superseded by a newer start/stop call: clean up immediately.
+        cameraService.stopCamera(videoRef.current);
+        return;
+      }
+
+      cameraActiveRef.current = true;
       setCameraActive(true);
+      selectedDeviceIdRef.current = streamInfo.deviceId;
       setSelectedDeviceId(streamInfo.deviceId);
       setActiveDeviceLabel(streamInfo.deviceLabel);
       setHasTorch(streamInfo.hasTorch);
       setActivePermission('granted');
+
+      if (streamInfo.facingMode === 'user' || streamInfo.facingMode === 'environment') {
+        facingModeRef.current = streamInfo.facingMode;
+        setActiveFacingMode(streamInfo.facingMode);
+      }
 
       setStreamDimensions({
         width: streamInfo.videoWidth,
@@ -276,19 +394,30 @@ export const ScanPapersPage: React.FC = () => {
       setAlignmentState('searching');
       setScanStatusMessage('Position all 4 corner black boxes within view');
 
+      // Re-trigger playback once active to ensure Android WebView / Chrome decodes visible frames
+      if (videoRef.current && videoRef.current.paused) {
+        videoRef.current.play().catch(() => {});
+      }
+
       // Refresh camera device list now that user granted permission (populates labels)
       enumerateCameras();
 
       startLiveScanningLoop();
     } catch (err: any) {
+      if (!isMountedRef.current || cameraSessionRef.current !== sessionId) return;
       console.error('Camera access error:', err);
       const friendlyMsg = cameraService.formatErrorMessage(err);
+      cameraActiveRef.current = false;
       setCameraError(friendlyMsg);
       setCameraActive(false);
       const perm = await cameraService.checkPermission();
-      setActivePermission(perm);
+      if (isMountedRef.current) {
+        setActivePermission(perm);
+      }
     } finally {
-      isStartingRef.current = false;
+      if (cameraSessionRef.current === sessionId) {
+        isStartingRef.current = false;
+      }
     }
   };
 
@@ -308,18 +437,23 @@ export const ScanPapersPage: React.FC = () => {
     setStreamDimensions({ width: vw, height: vh, isPortrait: streamIsPortrait });
 
     // Auto-detect if raw Android sensor is landscape on a portrait mobile phone
-    if (!manualRotationSet) {
+    if (!manualRotationSetRef.current) {
       const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
       if (isMobile && screenIsPortrait && !streamIsPortrait) {
+        feedRotationRef.current = 90;
         setFeedRotation(90);
       } else {
         // Stream is already portrait or desktop: Keep 0deg (prevents double rotation)
+        feedRotationRef.current = 0;
         setFeedRotation(0);
       }
     }
   };
 
   const stopCamera = () => {
+    cameraSessionRef.current++;
+    cameraActiveRef.current = false;
+
     // Unlock screen orientation
     try {
       ScreenOrientation.unlock();
@@ -331,12 +465,14 @@ export const ScanPapersPage: React.FC = () => {
       } catch (err) {}
     }
 
-    if (animationFrameRef.current) {
+    if (animationFrameRef.current !== null) {
       cancelAnimationFrame(animationFrameRef.current);
       animationFrameRef.current = null;
     }
 
     cameraService.stopCamera(videoRef.current);
+    stableCountRef.current = 0;
+    lastCornersRef.current = null;
     setTorchEnabled(false);
     setHasTorch(false);
     setCameraActive(false);
@@ -352,49 +488,74 @@ export const ScanPapersPage: React.FC = () => {
   };
 
   const handleToggleCameraFacing = async () => {
-    const nextFacing = activeFacingMode === 'environment' ? 'user' : 'environment';
+    const nextFacing = facingModeRef.current === 'environment' ? 'user' : 'environment';
+    facingModeRef.current = nextFacing;
     setActiveFacingMode(nextFacing);
 
-    // Look for matching camera in available devices
-    const matching = devices.find(d => 
-      (nextFacing === 'user' && (d.label.toLowerCase().includes('front') || d.label.toLowerCase().includes('user'))) ||
-      (nextFacing === 'environment' && (d.label.toLowerCase().includes('back') || d.label.toLowerCase().includes('rear') || d.label.toLowerCase().includes('environment')))
-    );
+    // Look for matching camera in available devices (excluding opposite-facing labels)
+    const matching = devices.find(d => {
+      const lower = d.label.toLowerCase();
+      if (nextFacing === 'user') {
+        return d.facingMode === 'user' || ((lower.includes('front') || lower.includes('user')) && !lower.includes('back'));
+      }
+      return d.facingMode === 'environment' || ((lower.includes('back') || lower.includes('rear') || lower.includes('environment')) && !lower.includes('front'));
+    });
 
     const targetId = matching ? matching.deviceId : '';
+    selectedDeviceIdRef.current = targetId;
     setSelectedDeviceId(targetId);
-    await startCamera(targetId);
+    await startCamera(targetId, nextFacing);
   };
 
   const flipCamera = async () => {
     if (devices.length < 2) return;
-    const currentIndex = devices.findIndex(d => d.deviceId === selectedDeviceId);
+    const currentIndex = devices.findIndex(d => d.deviceId === selectedDeviceIdRef.current);
     const nextIndex = (currentIndex + 1) % devices.length;
     const nextDev = devices[nextIndex];
+    selectedDeviceIdRef.current = nextDev.deviceId;
     setSelectedDeviceId(nextDev.deviceId);
     setActiveDeviceLabel(nextDev.label);
-    await startCamera(nextDev.deviceId);
+    await startCamera(nextDev.deviceId, nextDev.facingMode);
   };
 
   /**
    * Continuous Optical Analysis Loop for Automatic Capture
+   * Uses live refs exclusively so the loop never stalls on stale React closures.
    */
   const startLiveScanningLoop = () => {
+    if (animationFrameRef.current !== null) {
+      cancelAnimationFrame(animationFrameRef.current);
+      animationFrameRef.current = null;
+    }
+
     let lastEvalTime = 0;
 
     const tick = async (timestamp: number) => {
-      if (!videoRef.current || !cameraActive) return;
+      if (!isMountedRef.current || !cameraActiveRef.current || !videoRef.current) {
+        animationFrameRef.current = null;
+        return;
+      }
 
       const video = videoRef.current;
-      if (video.videoWidth > 0 && video.videoHeight > 0 && !isProcessing && selectedQuiz) {
+      if (
+        video.videoWidth > 0 &&
+        video.videoHeight > 0 &&
+        !isProcessingRef.current &&
+        !isModalPausedRef.current &&
+        selectedQuizRef.current
+      ) {
         // Fast alignment check every 220ms
-        if (timestamp - lastEvalTime > 220) {
+        if (timestamp - lastEvalTime >= 220) {
           lastEvalTime = timestamp;
           await evaluateLiveFrame();
         }
       }
 
-      animationFrameRef.current = requestAnimationFrame(tick);
+      if (isMountedRef.current && cameraActiveRef.current) {
+        animationFrameRef.current = requestAnimationFrame(tick);
+      } else {
+        animationFrameRef.current = null;
+      }
     };
 
     animationFrameRef.current = requestAnimationFrame(tick);
@@ -404,31 +565,43 @@ export const ScanPapersPage: React.FC = () => {
    * Evaluates the video frame for the 4 corner fiducials and stability.
    */
   const evaluateLiveFrame = async () => {
-    if (!videoRef.current || isProcessing) return;
+    if (
+      !videoRef.current ||
+      !cameraActiveRef.current ||
+      isProcessingRef.current ||
+      isModalPausedRef.current
+    ) {
+      return;
+    }
     const video = videoRef.current;
+    if (video.videoWidth === 0 || video.videoHeight === 0) return;
 
-    // Cooldown check: wait 2.5 seconds after a capture before auto-capturing again
+    // Cooldown check: wait 2.5 seconds after any capture before auto-capturing again
     const now = Date.now();
     if (now - lastCaptureTimeRef.current < 2500) {
       return;
     }
 
     try {
-      // Lightweight analysis canvas downsampled for high-speed detection (< 6ms)
+      const rotation = feedRotationRef.current;
+      const isRotated = rotation === 90 || rotation === 270;
+      const rawRotW = isRotated ? video.videoHeight : video.videoWidth;
+      const rawRotH = isRotated ? video.videoWidth : video.videoHeight;
+
+      // Adaptive downsampling targeting ~560px max dimension so small corner fiducials stay >= 5px
+      const scale = Math.min(0.65, Math.max(0.35, 560 / Math.max(1, rawRotW, rawRotH)));
       const testCanvas = canvasRef.current || document.createElement('canvas');
-      const scale = 0.5;
-      const isRotated = feedRotation === 90 || feedRotation === 270;
-      testCanvas.width = Math.round((isRotated ? video.videoHeight : video.videoWidth) * scale);
-      testCanvas.height = Math.round((isRotated ? video.videoWidth : video.videoHeight) * scale);
+      testCanvas.width = Math.max(1, Math.round(rawRotW * scale));
+      testCanvas.height = Math.max(1, Math.round(rawRotH * scale));
       const ctx = testCanvas.getContext('2d');
       if (!ctx) return;
 
-      if (feedRotation === 0) {
+      if (rotation === 0) {
         ctx.drawImage(video, 0, 0, testCanvas.width, testCanvas.height);
       } else {
         ctx.save();
         ctx.translate(testCanvas.width / 2, testCanvas.height / 2);
-        ctx.rotate((feedRotation * Math.PI) / 180);
+        ctx.rotate((rotation * Math.PI) / 180);
         ctx.drawImage(
           video,
           -Math.round(video.videoWidth * scale) / 2,
@@ -443,16 +616,17 @@ export const ScanPapersPage: React.FC = () => {
       const corners = findRegistrationCorners(ctx, testCanvas.width, testCanvas.height);
 
       if (corners) {
+        const maxDrift = Math.max(16, testCanvas.width * 0.045);
+
         // Check frame stability against last detected corners
         if (lastCornersRef.current) {
-          const drift = 
+          const drift =
             Math.hypot(corners.topLeft.x - lastCornersRef.current.tl.x, corners.topLeft.y - lastCornersRef.current.tl.y) +
             Math.hypot(corners.topRight.x - lastCornersRef.current.tr.x, corners.topRight.y - lastCornersRef.current.tr.y) +
             Math.hypot(corners.bottomRight.x - lastCornersRef.current.br.x, corners.bottomRight.y - lastCornersRef.current.br.y) +
             Math.hypot(corners.bottomLeft.x - lastCornersRef.current.bl.x, corners.bottomLeft.y - lastCornersRef.current.bl.y);
 
-          // If corner drift is under threshold (< 20px on downsampled frame), increment stability counter
-          if (drift < 20) {
+          if (drift < maxDrift) {
             stableCountRef.current++;
           } else {
             stableCountRef.current = 1;
@@ -472,7 +646,7 @@ export const ScanPapersPage: React.FC = () => {
         const isSharp = sharpness >= 45;
 
         // If stable for 2 consecutive evaluations (~440ms), sharp, and auto-capture enabled: TRIGGER!
-        if (autoCaptureEnabled && stableCountRef.current >= 2 && isSharp) {
+        if (autoCaptureEnabledRef.current && stableCountRef.current >= 2 && isSharp) {
           setAlignmentState('stable');
           setScanStatusMessage('Sheet aligned! Capturing and grading...');
           lastCaptureTimeRef.current = Date.now();
@@ -481,6 +655,12 @@ export const ScanPapersPage: React.FC = () => {
 
           // Trigger full capture
           await captureAndProcessFrame(false);
+        } else if (!autoCaptureEnabledRef.current && stableCountRef.current >= 2 && isSharp) {
+          setAlignmentState('stable');
+          setScanStatusMessage('Sheet aligned — Tap shutter to grade');
+        } else if (stableCountRef.current >= 2 && !isSharp) {
+          setAlignmentState('detected');
+          setScanStatusMessage('Hold steady to sharpen focus...');
         } else {
           setAlignmentState('detected');
           setScanStatusMessage('Sheet detected — Hold steady...');
@@ -501,33 +681,43 @@ export const ScanPapersPage: React.FC = () => {
   /**
    * Captures full-resolution frame from video or static image and executes OMR grading.
    */
-  const captureAndProcessFrame = async (isManualTrigger: boolean = true) => {
-    if (!videoRef.current || !selectedQuiz) return;
+  const captureAndProcessFrame = async (_isManualTrigger: boolean = true) => {
+    const activeQuiz = selectedQuizRef.current;
+    if (!videoRef.current || !activeQuiz || isProcessingRef.current) return;
     const video = videoRef.current;
     if (video.videoWidth === 0 || video.videoHeight === 0) return;
 
-    try {
-      setIsProcessing(true);
-      setAlignmentState('capturing');
+    const keysSnapshot = [...answerKeysRef.current];
+    const studentsSnapshot = [...studentsRef.current];
 
+    isProcessingRef.current = true;
+    lastCaptureTimeRef.current = Date.now();
+    setIsProcessing(true);
+    setAlignmentState('capturing');
+    setSaveErrorBanner(null);
+
+    try {
       // Vibrate mobile device upon capture
       if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
         navigator.vibrate?.([60]);
       }
 
+      const rotation = feedRotationRef.current;
       const canvas = document.createElement('canvas');
-      const isRotated = feedRotation === 90 || feedRotation === 270;
+      const isRotated = rotation === 90 || rotation === 270;
       canvas.width = isRotated ? video.videoHeight : video.videoWidth;
       canvas.height = isRotated ? video.videoWidth : video.videoHeight;
       const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      if (!ctx) {
+        throw new Error('Could not initialize canvas 2D context for capture.');
+      }
 
-      if (feedRotation === 0) {
+      if (rotation === 0) {
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
       } else {
         ctx.save();
         ctx.translate(canvas.width / 2, canvas.height / 2);
-        ctx.rotate((feedRotation * Math.PI) / 180);
+        ctx.rotate((rotation * Math.PI) / 180);
         ctx.drawImage(video, -video.videoWidth / 2, -video.videoHeight / 2, video.videoWidth, video.videoHeight);
         ctx.restore();
       }
@@ -535,28 +725,80 @@ export const ScanPapersPage: React.FC = () => {
 
       // Perform complete OMR recognition
       const result = await processOMRCanvas(
-        canvas, 
-        selectedQuiz.total_questions, 
-        selectedQuiz.options_per_question
+        canvas,
+        activeQuiz.total_questions,
+        activeQuiz.options_per_question
       );
 
-      await handleScanCompleted(result, snapshotUrl);
-    } catch (e) {
+      await handleScanCompleted(result, snapshotUrl, {
+        quiz: activeQuiz,
+        keys: keysSnapshot,
+        roster: studentsSnapshot,
+      });
+    } catch (e: any) {
       console.error('Error during OMR processing:', e);
+      const errMsg = e?.message || 'Unable to process scanned sheet.';
+      setSaveErrorBanner(`Scan error: ${errMsg}`);
+      setScanStatusMessage('Scan processing failed — please retry');
+      setAlignmentState('searching');
     } finally {
+      lastCaptureTimeRef.current = Date.now();
+      isProcessingRef.current = false;
       setIsProcessing(false);
     }
+  };
+
+  /**
+   * Checks whether a given student or raw identifier already has a submitted score in existingResults.
+   */
+  const checkDuplicateSubmission = (
+    existingResults: ExamResult[],
+    student: Student | null,
+    studentNum: string,
+    detectedLrn: string,
+    isBlankStudentNum: boolean,
+    isBlankLrn: boolean
+  ): boolean => {
+    if (student) {
+      const sNum = (student.student_number || '').trim();
+      const sLrn = (student.lrn || '').trim();
+      return existingResults.some(r => {
+        if (r.student_id) {
+          return r.student_id === student.id;
+        }
+        // Only match unassigned rows by raw identifier to avoid misread OCR history blocking another student
+        if (sNum && r.raw_student_number && (r.raw_student_number === sNum || r.raw_student_number.padStart(5, '0') === sNum.padStart(5, '0'))) {
+          return true;
+        }
+        if (sLrn && r.raw_lrn && r.raw_lrn.trim() === sLrn) {
+          return true;
+        }
+        return false;
+      });
+    }
+
+    return existingResults.some(r =>
+      (!r.student_id && !isBlankStudentNum && r.raw_student_number && (r.raw_student_number === studentNum || r.raw_student_number.padStart(5, '0') === studentNum)) ||
+      (!r.student_id && !isBlankLrn && r.raw_lrn && r.raw_lrn === detectedLrn)
+    );
   };
 
   /**
    * Processes a successful sheet recognition: matches student, grades answers,
    * auto-saves if confident and unique, or opens Manual Review if attention is required.
    */
-  const handleScanCompleted = async (data: ScannedSheetData, snapshotUrl: string) => {
-    if (!selectedQuiz) return;
+  const handleScanCompleted = async (
+    data: ScannedSheetData,
+    snapshotUrl: string,
+    contextSnapshot?: { quiz: Quiz; keys: AnswerKey[]; roster: Student[] }
+  ) => {
+    const activeQuiz = contextSnapshot?.quiz || selectedQuizRef.current;
+    const activeKeys = contextSnapshot?.keys || answerKeysRef.current;
+    const activeRoster = contextSnapshot?.roster || studentsRef.current;
+    if (!activeQuiz) return;
 
     // Audio cue
-    if (soundEnabled) {
+    if (soundEnabledRef.current) {
       playBeep();
     }
 
@@ -566,25 +808,27 @@ export const ScanPapersPage: React.FC = () => {
     const isBlankStudentNum = !studentNum || studentNum === '00000' || /^0+$/.test(studentNum);
     const isBlankLrn = !detectedLrn || /^0+$/.test(detectedLrn);
     const isBlankId = isBlankStudentNum && isBlankLrn;
+    const idIsComplete = data.idIsComplete ?? !isBlankId;
+    const idAmbiguousCount = data.idAmbiguousCount ?? 0;
 
     // Unambiguous student matching:
     // 1. Never match blank or all-zero '00000' IDs
-    // 2. If 12-digit LRN is detected, first match against s.lrn or s.student_number
-    // 3. If standard 5-digit ID, match against s.student_number or s.lrn
+    // 2. In 12-digit LRN mode, match against normalized s.lrn or s.student_number
+    // 3. In standard 5-digit ID mode, match against s.student_number (or padded 5-digit) or s.lrn
     // 4. Require exactly 1 unique student match to avoid ever assigning results to the wrong student.
     let matchingStudents: Student[] = [];
     if (!isBlankId) {
       if (detectedLrn && detectedLrn.length >= 10) {
-        matchingStudents = students.filter(s => {
-          const sLrn = (s.lrn || '').trim();
+        matchingStudents = activeRoster.filter(s => {
+          const sLrn = (s.lrn || '').replace(/\s+/g, '');
           const sNum = (s.student_number || '').trim();
           return sLrn === detectedLrn || sNum === detectedLrn;
         });
       }
-      if (matchingStudents.length === 0 && !isBlankStudentNum) {
-        matchingStudents = students.filter(s => {
+      if (matchingStudents.length === 0 && !isBlankStudentNum && data.idMode !== 'lrn_12') {
+        matchingStudents = activeRoster.filter(s => {
           const sNum = (s.student_number || '').trim();
-          const sLrn = (s.lrn || '').trim();
+          const sLrn = (s.lrn || '').replace(/\s+/g, '');
           if (!sNum || /^0+$/.test(sNum)) return false;
           return sNum === studentNum || sNum.padStart(5, '0') === studentNum || sLrn === studentNum;
         });
@@ -594,109 +838,160 @@ export const ScanPapersPage: React.FC = () => {
     const found = matchingStudents.length === 1 ? matchingStudents[0] : null;
 
     // Check for duplicate submission in current quiz
+    let existingResults: ExamResult[] = [];
     let isDuplicate = false;
+    let duplicateCheckError = false;
     try {
-      const existingResults = await db.getExamResults({ quizId: selectedQuiz.id });
-      isDuplicate = existingResults.some(r => 
-        (found && r.student_id === found.id) || 
-        (!isBlankStudentNum && r.raw_student_number && (r.raw_student_number === studentNum || r.raw_student_number.padStart(5, '0') === studentNum)) ||
-        (!isBlankLrn && r.raw_lrn && r.raw_lrn === detectedLrn)
+      existingResults = await db.getExamResults({ quizId: activeQuiz.id });
+      isDuplicate = checkDuplicateSubmission(
+        existingResults,
+        found,
+        studentNum,
+        detectedLrn,
+        isBlankStudentNum,
+        isBlankLrn
       );
     } catch (err) {
+      duplicateCheckError = true;
       console.warn('Error checking existing exam results:', err);
     }
 
-    // Grade against current quiz answer key
-    const evalResult = gradeScannedAnswers(data.questions, selectedQuiz, answerKeys);
+    // Grade against snapshotted quiz answer key
+    const evalResult = gradeScannedAnswers(data.questions, activeQuiz, activeKeys);
 
     // Quality gates: reject blurry, poorly lit, or misaligned scans
-    if (data.isBlurry && !autoCaptureEnabled) {
+    if (data.isBlurry && !autoCaptureEnabledRef.current) {
       setScanStatusMessage('Scan was blurry. Please hold steady and try again.');
     }
-    if (data.isPoorlyLit && !autoCaptureEnabled) {
+    if (data.isPoorlyLit && !autoCaptureEnabledRef.current) {
       setScanStatusMessage('Lighting is too dark. Please use flash or improve lighting.');
     }
 
     // Criteria for automatic saving:
     // 1. Auto-save is enabled
     // 2. Exactly one unique student is matched and registered
-    // 3. Student ID / LRN is not empty or dummy '00000'
+    // 3. Student ID / LRN is complete, non-blank, and has no ambiguous/double-marked ID columns
     // 4. Overall confidence is high (>= 70%)
     // 5. Corners are cleanly detected and image is sharp and properly illuminated
-    // 6. Not a duplicate submission
+    // 6. Duplicate check succeeded and confirmed not a duplicate submission
     // 7. No conflicting multiple marks
     const isCleanScan = !data.questions.some(q => q.isMultiple);
-    const canAutoSave = 
-      autoSaveEnabled && 
-      found !== null && 
-      !isBlankId && 
+    const canAutoSave =
+      autoSaveEnabledRef.current &&
+      found !== null &&
+      !isBlankId &&
+      idIsComplete &&
+      idAmbiguousCount === 0 &&
       !data.isBlurry &&
       !data.isPoorlyLit &&
       data.cornersDetected &&
-      data.overallConfidence >= 70 && 
-      !isDuplicate && 
+      data.overallConfidence >= 70 &&
+      !duplicateCheckError &&
+      !isDuplicate &&
       isCleanScan;
 
-    if (canAutoSave) {
-      // Automatic Record Saving without stopping
-      await executeSaveExamResult(
-        found.id,
-        studentNum || null,
-        detectedLrn || (studentNum.length >= 10 ? studentNum : null),
-        snapshotUrl,
-        evalResult,
-        data.overallConfidence,
-        false
-      );
-
-      // Display floating Auto-Save feedback toast
-      setAutoSaveToast({
-        studentName: `${found.last_name}, ${found.first_name}`,
-        studentNumber: studentNum || detectedLrn,
-        score: evalResult.totalScore,
-        maxScore: evalResult.maxScore,
-        percentage: evalResult.percentage,
-        passed: evalResult.passed,
-      });
-
-      // Perfect score celebration
-      if (evalResult.percentage === 100) {
-        confetti({ particleCount: 100, spread: 70, origin: { y: 0.6 } });
-      }
-
-      // Hide toast after 3.5 seconds
-      setTimeout(() => {
-        setAutoSaveToast(null);
-      }, 3500);
-
-      setAlignmentState('searching');
-      setScanStatusMessage(`Auto-saved: ${found.last_name} (${evalResult.percentage}%). Ready for next sheet.`);
-    } else {
-      // Require Manual Review
+    const openManualReview = (warningText: string | null, saveFailureMessage: string | null = null) => {
+      setReviewQuiz(activeQuiz);
+      setReviewAnswerKeys(activeKeys);
+      setReviewExistingResults(existingResults);
       setScanResult(data);
       setScannedImageUrl(snapshotUrl);
       setReviewQuestions([...data.questions]);
       setMatchedStudent(found || null);
       setManualStudentId(found ? found.id : '');
       setEvaluation(evalResult);
-
-      const displayIdentifier = detectedLrn || studentNum || 'Blank';
-      if (isDuplicate) {
-        setDuplicateWarning(`Warning: Student (${found ? `${found.last_name}, ${found.first_name}` : displayIdentifier}) already has a submitted score for this exam!`);
-      } else if (matchingStudents.length > 1) {
-        setDuplicateWarning(`Ambiguous match: Multiple students share identifier #${displayIdentifier}. Please manually select the correct student below.`);
-      } else if (isBlankId) {
-        setDuplicateWarning(`No Student ID or LRN bubbled on sheet. Please manually select the student from the roster below.`);
-      } else if (!found) {
-        setDuplicateWarning(`Identifier #${displayIdentifier} was not found in the student roster. Please assign or register student below.`);
-      } else if (!isCleanScan) {
-        setDuplicateWarning(`Review required: Paper contains multiple markings on one or more items.`);
-      } else {
-        setDuplicateWarning(null);
-      }
-
+      setDuplicateWarning(warningText);
+      setReviewSaveError(saveFailureMessage);
+      setAlignmentState('searching');
       setIsReviewOpen(true);
+    };
+
+    if (canAutoSave && found) {
+      const sanitizedStudentNumber = found.student_number || (isBlankStudentNum ? null : studentNum);
+      const sanitizedLrn = !isBlankLrn ? detectedLrn : (found.lrn || null);
+
+      try {
+        await executeSaveExamResult(
+          found.id,
+          sanitizedStudentNumber,
+          sanitizedLrn,
+          snapshotUrl,
+          evalResult,
+          data.overallConfidence,
+          false,
+          activeQuiz,
+          activeRoster
+        );
+
+        setSaveErrorBanner(null);
+
+        // Display floating Auto-Save feedback toast
+        setAutoSaveToast({
+          studentName: `${found.last_name}, ${found.first_name}`,
+          studentNumber: data.idMode === 'lrn_12' ? (sanitizedLrn || detectedLrn) : (sanitizedStudentNumber || studentNum),
+          score: evalResult.totalScore,
+          maxScore: evalResult.maxScore,
+          percentage: evalResult.percentage,
+          passed: evalResult.passed,
+        });
+
+        // Perfect score celebration
+        if (evalResult.percentage === 100) {
+          confetti({ particleCount: 100, spread: 70, origin: { y: 0.6 } });
+        }
+
+        // Hide toast after 3.5 seconds
+        setTimeout(() => {
+          if (isMountedRef.current) {
+            setAutoSaveToast(null);
+          }
+        }, 3500);
+
+        setAlignmentState('searching');
+        setScanStatusMessage(`Auto-saved: ${found.last_name} (${evalResult.percentage}%). Ready for next sheet.`);
+      } catch (saveErr: any) {
+        const errMsg = saveErr?.message || 'Unable to save exam result to Gradebook.';
+        console.error('Auto-save failed:', saveErr);
+        setSaveErrorBanner(`Auto-Save Failed for ${found.last_name}, ${found.first_name}: ${errMsg}`);
+        setScanStatusMessage('Auto-save failed — review & retry saving');
+        openManualReview(
+          null,
+          `Auto-save failed (${errMsg}). The graded paper is preserved below — please review and click "Confirm & Record to Gradebook" to retry.`
+        );
+      }
+      return;
     }
+
+    // Build clear reason why scan requires Manual Review
+    const displayIdentifier = (data.idMode === 'lrn_12' ? detectedLrn : studentNum) || detectedLrn || studentNum || 'Blank';
+    const expectedDigits = data.idMode === 'lrn_12' ? 12 : 5;
+    let warningMsg: string | null = null;
+
+    if (isDuplicate) {
+      warningMsg = `Warning: Student (${found ? `${found.last_name}, ${found.first_name}` : displayIdentifier}) already has a submitted score for this exam!`;
+    } else if (duplicateCheckError) {
+      warningMsg = `Could not verify duplicate submissions (offline or connection error). Please check before saving to avoid duplicate scores.`;
+    } else if (matchingStudents.length > 1) {
+      warningMsg = `Ambiguous match: Multiple students share identifier #${displayIdentifier}. Please manually select the correct student below.`;
+    } else if (isBlankId) {
+      warningMsg = `No Student ID or LRN bubbled on sheet. Please manually select the student from the roster below.`;
+    } else if (!idIsComplete || idAmbiguousCount > 0) {
+      warningMsg = `Unconfirmed ${data.idMode === 'lrn_12' ? '12-digit LRN' : 'Student ID'} (${data.idMarkedCount ?? 0}/${expectedDigits} columns clean${idAmbiguousCount > 0 ? `, ${idAmbiguousCount} multi-marked` : ''}). Verify student assignment carefully.`;
+    } else if (!found) {
+      warningMsg = `Identifier #${displayIdentifier} was not found in the student roster. Please assign or register student below.`;
+    } else if (!data.cornersDetected) {
+      warningMsg = `All 4 corner registration markers were not cleanly detected. Verify rectified answers and student assignment.`;
+    } else if (data.isBlurry) {
+      warningMsg = `Captured sheet sharpness was low (blur detected). Verify answers carefully before saving.`;
+    } else if (data.isPoorlyLit) {
+      warningMsg = `Captured sheet lighting was too dark. Verify answers carefully before saving.`;
+    } else if (!isCleanScan) {
+      warningMsg = `Review required: Paper contains multiple markings on one or more items.`;
+    } else if (data.overallConfidence < 70) {
+      warningMsg = `Low OMR confidence (${data.overallConfidence}%). Verify bubble markings before saving.`;
+    }
+
+    openManualReview(warningMsg, null);
   };
 
   /**
@@ -709,16 +1004,25 @@ export const ScanPapersPage: React.FC = () => {
     imageUrl: string | null,
     evalResult: GradingEvaluation,
     confidence: number,
-    needsReview: boolean
+    needsReview: boolean,
+    quizOverride?: Quiz | null,
+    rosterOverride?: Student[]
   ) => {
-    if (!selectedQuiz || isSavingRef.current) return;
+    const activeQuiz = quizOverride || selectedQuizRef.current;
+    const activeRoster = rosterOverride || studentsRef.current;
+    if (!activeQuiz) {
+      throw new Error('No active exam selected.');
+    }
+    if (isSavingRef.current) {
+      throw new Error('Another save operation is already in progress. Please wait.');
+    }
     isSavingRef.current = true;
 
     try {
       const saved = await db.saveExamResult({
-        quiz_id: selectedQuiz.id,
+        quiz_id: activeQuiz.id,
         student_id: targetStudentId,
-        teacher_id: selectedQuiz.teacher_id || '',
+        teacher_id: activeQuiz.teacher_id || '',
         raw_student_number: studentNumber,
         raw_lrn: lrn,
         scanned_image_url: imageUrl,
@@ -743,7 +1047,7 @@ export const ScanPapersPage: React.FC = () => {
       })));
 
       // Add to session tally list
-      const matched = students.find(s => s.id === targetStudentId);
+      const matched = activeRoster.find(s => s.id === targetStudentId);
       const newRecord: SessionScannedRecord = {
         id: saved.id || `session_${Date.now()}`,
         studentName: matched ? `${matched.last_name}, ${matched.first_name}` : `Student #${studentNumber || lrn || 'Unassigned'}`,
@@ -765,20 +1069,49 @@ export const ScanPapersPage: React.FC = () => {
   };
 
   const handleManualSave = async () => {
-    if (!selectedQuiz || !evaluation || savingResult || isSavingRef.current) return;
+    const activeQuiz = reviewQuiz || selectedQuizRef.current;
+    if (!activeQuiz || !evaluation || savingResult || isSavingRef.current) return;
 
     try {
       setSavingResult(true);
+      setReviewSaveError(null);
+      setSaveErrorBanner(null);
+
       const targetStudentId = manualStudentId || matchedStudent?.id || null;
+      const assignedStudent = targetStudentId
+        ? studentsRef.current.find(s => s.id === targetStudentId) || matchedStudent
+        : null;
+
+      const detectedNumRaw = (scanResult?.detectedStudentNumber || '').trim();
+      const detectedLrnRaw = (scanResult?.detectedLrn || '').trim();
+      const validDetectedNum =
+        detectedNumRaw && !/^0+$/.test(detectedNumRaw) && (scanResult?.idIsComplete ?? true)
+          ? detectedNumRaw
+          : null;
+      const validDetectedLrn =
+        detectedLrnRaw && !/^0+$/.test(detectedLrnRaw) && (scanResult?.idIsComplete ?? true)
+          ? detectedLrnRaw
+          : null;
+
+      // When manually assigned to a registered student, bind raw identifiers to that confirmed student
+      // so a misread OCR number cannot pollute future duplicate detection for another student.
+      const finalStudentNumber = assignedStudent
+        ? assignedStudent.student_number
+        : validDetectedNum;
+      const finalLrn = assignedStudent
+        ? (assignedStudent.lrn || (scanResult?.idMode === 'lrn_12' ? validDetectedLrn : null))
+        : validDetectedLrn;
 
       await executeSaveExamResult(
         targetStudentId,
-        scanResult?.detectedStudentNumber || null,
-        scanResult?.detectedLrn || null,
+        finalStudentNumber,
+        finalLrn,
         scannedImageUrl,
         evaluation,
         scanResult?.overallConfidence || 95,
-        reviewQuestions.some(q => q.isMultiple || q.confidence < 50)
+        reviewQuestions.some(q => q.isMultiple || q.confidence < 50),
+        activeQuiz,
+        studentsRef.current
       );
 
       if (evaluation.percentage === 100) {
@@ -786,9 +1119,13 @@ export const ScanPapersPage: React.FC = () => {
       }
 
       setIsReviewOpen(false);
-      setScanStatusMessage(`Saved result for ${matchedStudent ? matchedStudent.last_name : 'Student'} (${evaluation.percentage}%).`);
+      setReviewSaveError(null);
+      setDuplicateWarning(null);
+      setScanStatusMessage(`Saved result for ${assignedStudent ? assignedStudent.last_name : 'Unassigned Student'} (${evaluation.percentage}%).`);
     } catch (err: any) {
-      alert('Error saving exam result: ' + err.message);
+      const msg = err?.message || 'Failed to record exam result.';
+      setReviewSaveError(`Save Error: ${msg}`);
+      setSaveErrorBanner(`Save failed: ${msg}`);
     } finally {
       setSavingResult(false);
     }
@@ -816,7 +1153,11 @@ export const ScanPapersPage: React.FC = () => {
    */
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !selectedQuiz) return;
+    const activeQuiz = selectedQuizRef.current;
+    if (!file || !activeQuiz || isProcessingRef.current) return;
+
+    const keysSnapshot = [...answerKeysRef.current];
+    const studentsSnapshot = [...studentsRef.current];
 
     const img = new Image();
     const reader = new FileReader();
@@ -833,16 +1174,28 @@ export const ScanPapersPage: React.FC = () => {
         const snapshotUrl = canvas.toDataURL('image/jpeg', 0.88);
 
         try {
+          isProcessingRef.current = true;
+          lastCaptureTimeRef.current = Date.now();
           setIsProcessing(true);
+          setSaveErrorBanner(null);
+
           const result = await processOMRCanvas(
-            canvas, 
-            selectedQuiz.total_questions, 
-            selectedQuiz.options_per_question
+            canvas,
+            activeQuiz.total_questions,
+            activeQuiz.options_per_question
           );
-          await handleScanCompleted(result, snapshotUrl);
+          await handleScanCompleted(result, snapshotUrl, {
+            quiz: activeQuiz,
+            keys: keysSnapshot,
+            roster: studentsSnapshot,
+          });
         } catch (err: any) {
-          alert('OMR recognition error: ' + err.message);
+          const msg = err?.message || 'Unable to process uploaded image.';
+          setSaveErrorBanner(`Upload scan error: ${msg}`);
+          alert('OMR recognition error: ' + msg);
         } finally {
+          lastCaptureTimeRef.current = Date.now();
+          isProcessingRef.current = false;
           setIsProcessing(false);
           if (fileInputRef.current) fileInputRef.current.value = '';
         }
@@ -857,23 +1210,31 @@ export const ScanPapersPage: React.FC = () => {
    * Supports testing both 5-digit Student ID and 12-digit DepEd LRN sheets.
    */
   const handleScanSampleSheet = async (mode: 'student_id_5' | 'lrn_12' = 'student_id_5') => {
-    if (!selectedQuiz) return;
+    const activeQuiz = selectedQuizRef.current;
+    if (!activeQuiz || isProcessingRef.current) return;
+
+    const keysSnapshot = [...answerKeysRef.current];
+    const studentsSnapshot = [...studentsRef.current];
+
     try {
+      isProcessingRef.current = true;
+      lastCaptureTimeRef.current = Date.now();
       setIsProcessing(true);
+      setSaveErrorBanner(null);
       setScanStatusMessage(`Synthesizing sample ${mode === 'lrn_12' ? '12-Digit LRN' : '5-Digit ID'} sheet & running OMR engine...`);
       const canvas = document.createElement('canvas');
       canvas.width = CANONICAL_WIDTH;
       canvas.height = CANONICAL_HEIGHT;
 
       // Draw high-resolution answer sheet directly
-      const qOptionsCount = selectedQuiz.options_per_question || 4;
+      const qOptionsCount = activeQuiz.options_per_question || 4;
       await renderAnswerSheetToCanvas(canvas, {
-        title: selectedQuiz.title,
-        className: selectedQuiz.class_name || 'Physics Alpha',
-        examDate: selectedQuiz.exam_date,
-        totalQuestions: selectedQuiz.total_questions,
+        title: activeQuiz.title,
+        className: activeQuiz.class_name || 'Physics Alpha',
+        examDate: activeQuiz.exam_date,
+        totalQuestions: activeQuiz.total_questions,
         optionsCount: qOptionsCount,
-        quizId: selectedQuiz.id,
+        quizId: activeQuiz.id,
         idMode: mode,
       });
 
@@ -917,9 +1278,9 @@ export const ScanPapersPage: React.FC = () => {
       }
 
       // Mark question bubbles
-      const qBubbles = getQuestionBubbleCoordinates(selectedQuiz.total_questions, qOptionsCount);
-      for (let q = 1; q <= selectedQuiz.total_questions; q++) {
-        const key = answerKeys.find(k => k.question_number === q);
+      const qBubbles = getQuestionBubbleCoordinates(activeQuiz.total_questions, qOptionsCount);
+      for (let q = 1; q <= activeQuiz.total_questions; q++) {
+        const key = keysSnapshot.find(k => k.question_number === q);
         let chosenOpt = key?.correct_options[0] || 'A';
         // Add 2 realistic student errors for realistic grading
         if (q === 4) chosenOpt = chosenOpt === 'A' ? 'B' : 'A';
@@ -938,11 +1299,19 @@ export const ScanPapersPage: React.FC = () => {
       }
 
       const snapshotUrl = canvas.toDataURL('image/jpeg', 0.9);
-      const result = await processOMRCanvas(canvas, selectedQuiz.total_questions, qOptionsCount);
-      await handleScanCompleted(result, snapshotUrl);
+      const result = await processOMRCanvas(canvas, activeQuiz.total_questions, qOptionsCount);
+      await handleScanCompleted(result, snapshotUrl, {
+        quiz: activeQuiz,
+        keys: keysSnapshot,
+        roster: studentsSnapshot,
+      });
     } catch (err: any) {
-      alert('Sample test sheet scanning error: ' + err.message);
+      const msg = err?.message || 'Unable to scan sample sheet.';
+      setSaveErrorBanner(`Sample scan error: ${msg}`);
+      alert('Sample test sheet scanning error: ' + msg);
     } finally {
+      lastCaptureTimeRef.current = Date.now();
+      isProcessingRef.current = false;
       setIsProcessing(false);
     }
   };
@@ -951,7 +1320,9 @@ export const ScanPapersPage: React.FC = () => {
    * Color-coded answer override toggle.
    */
   const handleToggleOptionOverride = (qNumber: number, option: string) => {
-    if (!selectedQuiz) return;
+    const activeQuiz = reviewQuiz || selectedQuizRef.current;
+    const activeKeys = reviewAnswerKeys.length > 0 ? reviewAnswerKeys : answerKeysRef.current;
+    if (!activeQuiz) return;
 
     setReviewQuestions(prev => {
       const updated = prev.map(q => {
@@ -969,7 +1340,7 @@ export const ScanPapersPage: React.FC = () => {
         };
       });
 
-      const newEval = gradeScannedAnswers(updated, selectedQuiz, answerKeys);
+      const newEval = gradeScannedAnswers(updated, activeQuiz, activeKeys);
       setEvaluation(newEval);
       return updated;
     });
@@ -1051,16 +1422,22 @@ export const ScanPapersPage: React.FC = () => {
             : "relative w-full aspect-[3/4] sm:aspect-[9/16] min-h-[480px] max-h-[76vh] rounded-3xl overflow-hidden bg-slate-950 shadow-2xl border-4 border-slate-800 flex items-center justify-center select-none"
         }
       >
-        {/* Continuous Video Feed Element - Kept permanently mounted to prevent ref deadlock */}
-        <video
-          ref={videoRef}
-          playsInline
-          muted
-          autoPlay
-          onLoadedMetadata={inspectAndConfigureStreamOrientation}
-          style={
-            cameraActive
-              ? isRotated90
+        {/* Continuous Video Feed Element - Always rendered (opacity-0 when idle, never display:none)
+            and centered inside an absolute layer so overlays never shrink the preview on Android */}
+        <div
+          className={`absolute inset-0 flex items-center justify-center overflow-hidden pointer-events-none z-0 transition-opacity duration-200 ${
+            cameraActive ? 'opacity-100' : 'opacity-0'
+          }`}
+        >
+          <video
+            ref={videoRef}
+            playsInline
+            muted
+            autoPlay
+            onLoadedMetadata={inspectAndConfigureStreamOrientation}
+            onResize={inspectAndConfigureStreamOrientation}
+            style={
+              cameraActive && isRotated90
                 ? {
                     width: containerSize.height ? `${containerSize.height}px` : '100%',
                     height: containerSize.width ? `${containerSize.width}px` : '100%',
@@ -1070,21 +1447,37 @@ export const ScanPapersPage: React.FC = () => {
                 : {
                     width: '100%',
                     height: '100%',
-                    transform: feedRotation === 180 ? 'rotate(180deg)' : 'none',
+                    transform: cameraActive && feedRotation === 180 ? 'rotate(180deg)' : 'none',
                     objectFit: isFullScreen ? 'cover' : 'contain',
                   }
-              : { display: 'none' }
-          }
-          className={`transition-transform duration-200 ${
-            cameraActive
-              ? isFullScreen ? 'absolute inset-0 w-full h-full object-cover' : 'w-full h-full object-contain'
-              : 'hidden'
-          }`}
-        />
+            }
+            className="shrink-0 transition-transform duration-200"
+          />
+        </div>
         <canvas ref={canvasRef} className="hidden" />
 
+        {saveErrorBanner && (
+          <div className="absolute top-14 inset-x-3 sm:inset-x-6 p-3 rounded-2xl bg-red-950/95 backdrop-blur-md border border-red-500 text-white shadow-2xl z-40 flex items-start justify-between gap-2.5">
+            <div className="flex items-start gap-2 text-xs">
+              <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-extrabold text-red-100">Save / Scan Alert</p>
+                <p className="text-[11px] text-red-200 leading-snug mt-0.5">{saveErrorBanner}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSaveErrorBanner(null)}
+              className="p-1 rounded-lg hover:bg-red-900/60 text-red-200 shrink-0"
+              title="Dismiss error"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
         {cameraActive ? (
-          <div className="relative w-full h-full flex items-center justify-center overflow-hidden">
+          <div className="relative w-full h-full flex items-center justify-center overflow-hidden z-10">
             {/* Viewfinder Overlaid Top Header Bar */}
             <div className="absolute top-0 inset-x-0 z-20 flex items-center justify-between p-3 bg-gradient-to-b from-black/85 via-black/40 to-transparent">
               {/* Stream Resolution & Orientation Badge */}
@@ -1475,6 +1868,17 @@ export const ScanPapersPage: React.FC = () => {
       >
         {evaluation && (
           <div className="space-y-5">
+            {/* Explicit Auto-Save / Manual Save Error Banner */}
+            {reviewSaveError && (
+              <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-400 dark:border-red-700 text-red-900 dark:text-red-100 flex items-start gap-2.5 text-xs">
+                <AlertCircle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-extrabold">Saving Failed — Score Not Yet Recorded</p>
+                  <p className="text-[11px] text-red-800 dark:text-red-200 mt-0.5">{reviewSaveError}</p>
+                </div>
+              </div>
+            )}
+
             {/* Warning Banner if Unmatched, Duplicate, or Low Confidence */}
             {duplicateWarning && (
               <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-100 flex items-start gap-2.5 text-xs">
@@ -1542,9 +1946,16 @@ export const ScanPapersPage: React.FC = () => {
                 <select
                   value={manualStudentId || matchedStudent?.id || ''}
                   onChange={(e) => {
-                    setManualStudentId(e.target.value);
-                    const s = students.find(item => item.id === e.target.value);
-                    setMatchedStudent(s || null);
+                    const nextId = e.target.value;
+                    setManualStudentId(nextId);
+                    const s = students.find(item => item.id === nextId) || null;
+                    setMatchedStudent(s);
+
+                    if (s && reviewExistingResults.some(r => r.student_id === s.id)) {
+                      setDuplicateWarning(`Warning: Selected student (${s.last_name}, ${s.first_name}) already has a submitted score for this exam!`);
+                    } else if (duplicateWarning?.startsWith('Warning: ')) {
+                      setDuplicateWarning(null);
+                    }
                   }}
                   className="px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold focus:ring-2 focus:ring-brand-500 max-w-xs"
                 >
@@ -1721,8 +2132,14 @@ export const ScanPapersPage: React.FC = () => {
                 variant="outline"
                 size="sm"
                 onClick={() => {
+                  lastCaptureTimeRef.current = Date.now();
                   setIsReviewOpen(false);
-                  startCamera();
+                  setReviewSaveError(null);
+                  setDuplicateWarning(null);
+                  setScanStatusMessage('Position all 4 corner black boxes within view');
+                  if (!cameraActiveRef.current) {
+                    startCamera();
+                  }
                 }}
                 leftIcon={<RefreshCw className="w-4 h-4" />}
               >

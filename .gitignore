@@ -1,0 +1,18 @@
+node_modules
+.vite
+dist
+*.local
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Android / Gradle build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/capacitor-cordova-android-plugins/build/
+android/app/src/main/assets/public/
+android/local.properties
+release-apk/
